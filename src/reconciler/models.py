@@ -1,0 +1,80 @@
+"""Domain models for bank statement and invoice reconciliation."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class BankTransaction(BaseModel):
+    """Normalized bank statement transaction."""
+
+    transaction_id: str = Field(description="Unique identifier for the transaction row (e.g., TXN-001)")
+    transaction_date: date | None = Field(default=None, description="Posting or transaction date")
+    description: str = Field(description="Transaction description or memo")
+    amount: float = Field(description="Transaction amount (normalized to positive magnitude for payments, or signed if applicable)")
+    raw_amount: float = Field(description="Original signed amount from the statement")
+    direction: Literal["debit", "credit", "unknown"] = Field(
+        default="unknown",
+        description="Whether this row is an outgoing payment (debit) or incoming receipt (credit)",
+    )
+    currency: str = Field(default="USD", description="3-letter currency code if known")
+    reference: str | None = Field(default=None, description="Reference or check number if present")
+    raw_row: dict[str, Any] = Field(default_factory=dict, description="Original Excel row values")
+
+
+class InvoiceDocument(BaseModel):
+    """Extracted metadata from a PDF invoice document."""
+
+    invoice_id: str = Field(description="Unique identifier assigned to this document (e.g., INV-001)")
+    filename: str = Field(description="PDF filename")
+    file_path: str = Field(description="Absolute or resolved path to the PDF file")
+    invoice_number: str | None = Field(default=None, description="Invoice number printed on the document")
+    vendor: str | None = Field(default=None, description="Vendor or issuer name")
+    invoice_date: date | None = Field(default=None, description="Invoice issue date")
+    due_date: date | None = Field(default=None, description="Payment due date")
+    total_amount: float | None = Field(default=None, description="Total amount due on the invoice")
+    currency: str = Field(default="USD", description="3-letter currency code if known")
+    extraction_method: Literal["text", "ocr", "vision", "failed"] = Field(
+        default="text",
+        description="How text was extracted from the PDF",
+    )
+    notes: str | None = Field(default=None, description="Additional extracted context or warnings")
+
+
+class MatchCandidate(BaseModel):
+    """A deterministic candidate pairing between a transaction and one or more invoices."""
+
+    transaction_id: str
+    invoice_ids: list[str]
+    match_type: Literal["one_to_one", "one_to_many"]
+    total_invoice_amount: float
+    amount_diff: float
+    score: float = Field(description="Heuristic similarity score from 0.0 to 1.0")
+    reason: str
+
+
+class TransactionMatch(BaseModel):
+    """A confirmed match between a bank transaction and one or more invoice documents."""
+
+    transaction: BankTransaction
+    invoices: list[InvoiceDocument]
+    match_type: Literal["one_to_one", "one_to_many"]
+    confidence: Literal["high", "medium", "low"] = "medium"
+    rationale: str = ""
+
+
+class ReconciliationReport(BaseModel):
+    """Complete reconciliation output."""
+
+    bank_statement_path: str
+    invoices_dir: str
+    model_name: str
+    transactions: list[BankTransaction] = Field(default_factory=list)
+    invoices: list[InvoiceDocument] = Field(default_factory=list)
+    matches: list[TransactionMatch] = Field(default_factory=list)
+    unmatched_transactions: list[BankTransaction] = Field(default_factory=list)
+    unmatched_invoices: list[InvoiceDocument] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

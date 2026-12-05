@@ -1,0 +1,151 @@
+"""Typer CLI entry point for the bank statement & invoice reconciliation agent."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+
+from reconciler.excel_extractor import extract_bank_transactions
+from reconciler.llm import create_ollama_llm, ensure_ollama_running
+from reconciler.matcher import reconcile
+from reconciler.pdf_extractor import extract_invoices_from_directory
+from reconciler.reporter import print_console_report, write_markdown_report
+
+app = typer.Typer(
+    name="reconcile",
+    help="Reconcile an Excel bank statement against PDF invoice documents using LangChain + Ollama.",
+    add_completion=False,
+)
+
+
+def run_reconciliation(
+    bank_statement: Path,
+    invoices_dir: Path,
+    model: str = "bonsai-2",
+    base_url: str = "http://localhost:11434",
+    output: Path = Path("reconciliation_report.md"),
+    amount_tolerance: float = 0.01,
+    date_window_days: int = 14,
+    max_group_size: int = 5,
+    auto_start_ollama: bool = True,
+    verbose: bool = False,
+    console: Console | None = None,
+) -> Path:
+    """Execute the full reconciliation pipeline and write the Markdown report."""
+    out = console or Console()
+    llm = create_ollama_llm(model=model, base_url=base_url)
+
+    startup_warnings: list[str] = []
+    started_proc = None
+    if llm is not None:
+        ok, started_proc, ollama_msg = ensure_ollama_running(
+            base_url=base_url,
+            model=model,
+            auto_start=auto_start_ollama,
+        )
+        if started_proc is not None:
+            out.print(f"[green]Started local Ollama server[/green] for [cyan]{base_url}[/cyan].")
+        if ollama_msg:
+            out.print(f"[bold yellow]Warning:[/bold yellow] {ollama_msg}")
+            startup_warnings.append(ollama_msg)
+        if not ok:
+            llm = None
+
+    try:
+        out.print(f"[bold]1/3[/bold] Extracting bank transactions from [cyan]{bank_statement}[/cyan]...")
+        transactions, txn_warnings = extract_bank_transactions(bank_statement, llm=llm)
+
+        out.print(f"[bold]2/3[/bold] Extracting PDF invoices from [cyan]{invoices_dir}[/cyan]...")
+        invoices, inv_warnings = extract_invoices_from_directory(invoices_dir, llm=llm)
+
+        out.print(f"[bold]3/3[/bold] Reconciling {len(transactions)} transactions with {len(invoices)} invoices using [cyan]{model}[/cyan]...")
+        report = reconcile(
+            transactions=transactions,
+            invoices=invoices,
+            bank_statement_path=str(bank_statement),
+            invoices_dir=str(invoices_dir),
+            model_name=model,
+            llm=llm,
+            amount_tolerance=amount_tolerance,
+            date_window_days=date_window_days,
+            max_group_size=max_group_size,
+            warnings=startup_warnings + txn_warnings + inv_warnings,
+            verbose=verbose,
+        )
+
+        written_path = write_markdown_report(report, output)
+        print_console_report(report, output_path=written_path, console=out)
+        return written_path
+    finally:
+        if started_proc is not None:
+            started_proc.terminate()
+            try:
+                started_proc.wait(timeout=5)
+            except Exception:
+                started_proc.kill()
+
+
+@app.command()
+def main(
+    bank_statement: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx/.xls)"),
+    ],
+    invoices_dir: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=False, dir_okay=True, readable=True, help="Directory containing PDF invoice documents"),
+    ],
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
+    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
+    base_url: Annotated[
+        str,
+        typer.Option("--base-url", help="Ollama server base URL"),
+    ] = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="Output path for the Markdown reconciliation report"),
+    ] = Path("reconciliation_report.md"),
+    amount_tolerance: Annotated[
+        float,
+        typer.Option("--amount-tolerance", help="Maximum allowed amount difference for matching"),
+    ] = 0.01,
+    date_window_days: Annotated[
+        int,
+        typer.Option("--date-window-days", help="Preferred days between invoice date and bank posting date"),
+    ] = 14,
+    max_group_size: Annotated[
+        int,
+        typer.Option("--max-group-size", help="Maximum number of invoices in a 1-to-many match"),
+    ] = 5,
+    auto_start_ollama: Annotated[
+        bool,
+        typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
+    ] = True,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Include agent tool-call trace in report warnings"),
+    ] = False,
+) -> None:
+    """Reconcile a bank statement Excel file with PDF invoice documents."""
+    run_reconciliation(
+        bank_statement=bank_statement,
+        invoices_dir=invoices_dir,
+        model=model,
+        base_url=base_url,
+        output=output,
+        amount_tolerance=amount_tolerance,
+        date_window_days=date_window_days,
+        max_group_size=max_group_size,
+        auto_start_ollama=auto_start_ollama,
+        verbose=verbose,
+    )
+
+
+if __name__ == "__main__":
+    app()

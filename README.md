@@ -1,0 +1,60 @@
+# Bank Statement & Invoice Reconciler
+
+A Python CLI agent built with **LangChain** and **Ollama** (default model: `bonsai-2`) that reconciles an Excel bank statement against a directory of PDF invoice documents.
+
+## Features
+- **Excel Bank Statement Extraction**: Reads `.xlsx` / `.xls` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
+- **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`fitz`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
+- **1-to-1 and 1-to-Many Reconciliation Agent**: Generates exact, near-amount, and subset-sum candidate matches, then uses a LangChain `ChatOllama` tool-calling agent (with structured JSON fallback) to adjudicate matches and handle vendor/date variations.
+- **Console & Markdown Reporting**: Prints a rich summary table to the terminal and writes a detailed Markdown report (`reconciliation_report.md`) covering:
+  1. Matched bank transactions and their corresponding invoice document(s)
+  2. Unmatched bank transactions
+  3. Unmatched invoice documents
+
+## Installation
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+Ensure Ollama is running locally and your model is available:
+
+```bash
+ollama pull bonsai-2
+```
+
+For scanned PDFs using Tesseract OCR, install `tesseract` (e.g. `brew install tesseract` on macOS). If Tesseract is not installed, the extractor falls back to Ollama vision.
+
+## Dev Container
+
+A VS Code Dev Container configuration is included in `.devcontainer/` with Python 3.12, Tesseract OCR (`eng` and `por`), and the Ollama CLI pre-installed, and it automatically installs the project in editable mode (`pip install -e ".[dev]"`).
+
+1. Open the repository in VS Code and run **Dev Containers: Reopen in Container**.
+2. Once inside the container, pull the default model (stored in a persistent Docker volume):
+
+```bash
+ollama pull bonsai-2
+```
+
+## Usage
+
+```bash
+reconcile path/to/bank_statement.xlsx path/to/invoices_dir/
+```
+
+### Options
+- `--model TEXT` / `OLLAMA_MODEL` env var: Ollama model name (default: `bonsai-2`)
+- `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)
+- `--output PATH`: Output Markdown report path (default: `reconciliation_report.md`)
+- `--amount-tolerance FLOAT`: Allowed amount difference for matching (default: `0.01`)
+- `--date-window-days INT`: Preferred date window in days between invoice and bank transaction (default: `14`)
+- `--max-group-size INT`: Maximum number of invoices combined in a 1-to-many match (default: `5`)
+- `--verbose`: Show detailed extraction and agent reasoning logs
+
+## Running Tests
+
+```bash
+pytest
+```

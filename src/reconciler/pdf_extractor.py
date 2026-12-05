@@ -1,0 +1,246 @@
+"""Extract structured invoice metadata from PDF files (text + OCR/vision fallback)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import re
+import shutil
+from pathlib import Path
+from typing import Literal
+
+import fitz  # PyMuPDF
+import pytesseract
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from reconciler.llm import invoke_structured, parse_flexible_amount, parse_flexible_date
+from reconciler.models import InvoiceDocument
+
+
+class InvoiceExtractionSchema(BaseModel):
+    """Structured fields extracted from an invoice PDF."""
+
+    invoice_number: str | None = Field(default=None, description="Invoice number or ID")
+    vendor: str | None = Field(default=None, description="Vendor, supplier, or issuer name")
+    invoice_date: str | None = Field(default=None, description="Invoice issue date (YYYY-MM-DD preferred)")
+    due_date: str | None = Field(default=None, description="Payment due date (YYYY-MM-DD preferred)")
+    total_amount: float | None = Field(default=None, description="Total invoice amount due")
+    currency: str = Field(default="USD", description="3-letter currency code (e.g. USD, EUR)")
+    notes: str | None = Field(default=None, description="Brief summary of line items or payment terms")
+
+
+def _extract_text_pymupdf(pdf_path: Path) -> str:
+    """Extract selectable text from all pages of a PDF."""
+    doc = fitz.open(pdf_path)
+    try:
+        pages = [page.get_text("text") for page in doc]
+        return "\n".join(pages).strip()
+    finally:
+        doc.close()
+
+
+def _render_pdf_pages_to_png_bytes(pdf_path: Path, max_pages: int = 3, dpi: int = 200) -> list[bytes]:
+    """Render up to `max_pages` of a PDF into PNG byte buffers."""
+    doc = fitz.open(pdf_path)
+    try:
+        images: list[bytes] = []
+        for page_index in range(min(len(doc), max_pages)):
+            page = doc[page_index]
+            pix = page.get_pixmap(dpi=dpi)
+            images.append(pix.tobytes("png"))
+        return images
+    finally:
+        doc.close()
+
+
+def _ocr_images(png_pages: list[bytes]) -> str:
+    """Run Tesseract OCR on rendered PNG pages."""
+    texts: list[str] = []
+    for png_bytes in png_pages:
+        img = Image.open(io.BytesIO(png_bytes))
+        texts.append(pytesseract.image_to_string(img))
+    return "\n".join(texts).strip()
+
+
+def _vision_extract_text(llm: BaseChatModel, png_pages: list[bytes]) -> str:
+    """Use an Ollama multimodal model to transcribe scanned invoice pages."""
+    content: list[dict[str, object]] = [
+        {
+            "type": "text",
+            "text": (
+                "Transcribe all text, numbers, dates, vendor names, invoice numbers, "
+                "and totals from this invoice image accurately."
+            ),
+        }
+    ]
+    for png_bytes in png_pages:
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+
+    response = llm.invoke(
+        [
+            SystemMessage(content="You are an accurate document OCR assistant."),
+            HumanMessage(content=content),  # type: ignore[arg-type]
+        ]
+    )
+    return response.content if isinstance(response.content, str) else str(response.content)
+
+
+def _heuristic_invoice_parse(text: str) -> InvoiceExtractionSchema:
+    """Regex-based fallback for common invoice fields (EN/PT) when LLM extraction is unavailable."""
+    inv_match = re.search(
+        r"(?:fatura[\-\s]*recibo\s*(?:n[º°o]\.?|#|number)?|fatura\s*(?:n[º°o]\.?|#)|"
+        r"invoice\s*(?:no\.?|number|#)|\binv\b\s*#?)\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/]{1,30})",
+        text,
+        re.IGNORECASE,
+    )
+    inv_num = inv_match.group(1) if inv_match else None
+    if inv_num and inv_num.lower() in {"invoice", "fatura", "page", "date"}:
+        inv_num = None
+
+    total_match = re.search(
+        r"(?:total\s*(?:a\s*pagar|geral|fatura|amount|due)?|valor\s*total|amount\s*due|balance\s*due|"
+        r"montante\s*total)\s*[:$]?\s*([$€£]?\s*[\d.\s,]+[.,]\d{2}\s*(?:[$€£]|EUR|USD)?)",
+        text,
+        re.IGNORECASE,
+    )
+    date_match = re.search(
+        r"(?:invoice\s*date|data\s*(?:de\s*emiss[ãa]o|da\s*fatura|documento)?|date)\s*[:]?\s*"
+        r"(\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})",
+        text,
+        re.IGNORECASE,
+    )
+    currency = "EUR" if ("€" in text or re.search(r"\bEUR\b", text)) else "USD"
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    vendor_guess = None
+    for line in lines:
+        low = line.lower()
+        if any(skip in low for skip in ("page ", "página ", "invoice", "fatura", "recibo")):
+            continue
+        vendor_guess = line
+        break
+
+    return InvoiceExtractionSchema(
+        invoice_number=inv_num,
+        vendor=vendor_guess,
+        invoice_date=date_match.group(1) if date_match else None,
+        total_amount=parse_flexible_amount(total_match.group(1)) if total_match else None,
+        currency=currency,
+    )
+
+
+def extract_invoice_from_pdf(
+    pdf_path: Path,
+    invoice_id: str,
+    llm: BaseChatModel | None = None,
+) -> tuple[InvoiceDocument, list[str]]:
+    """Extract an InvoiceDocument from a single PDF file."""
+    warnings: list[str] = []
+    method: Literal["text", "ocr", "vision", "failed"] = "text"
+
+    text = _extract_text_pymupdf(pdf_path)
+    if len(re.sub(r"\s+", "", text)) < 30:
+        png_pages = _render_pdf_pages_to_png_bytes(pdf_path)
+        if shutil.which("tesseract") is not None:
+            try:
+                ocr_text = _ocr_images(png_pages)
+                if len(re.sub(r"\s+", "", ocr_text)) >= 15:
+                    text = ocr_text
+                    method = "ocr"
+            except Exception as exc:
+                warnings.append(f"{pdf_path.name}: Tesseract OCR failed ({exc}).")
+        else:
+            warnings.append(f"{pdf_path.name}: Scanned PDF detected and 'tesseract' binary not found; trying vision fallback.")
+
+        if method == "text" and len(re.sub(r"\s+", "", text)) < 30 and llm is not None:
+            try:
+                vision_text = _vision_extract_text(llm, png_pages)
+                if vision_text.strip():
+                    text = vision_text
+                    method = "vision"
+            except Exception as exc:
+                warnings.append(f"{pdf_path.name}: Vision fallback failed ({exc}).")
+
+    if not text.strip():
+        method = "failed"
+        warnings.append(f"{pdf_path.name}: No text could be extracted.")
+        return (
+            InvoiceDocument(
+                invoice_id=invoice_id,
+                filename=pdf_path.name,
+                file_path=str(pdf_path.resolve()),
+                extraction_method=method,
+                notes="Failed to extract text from PDF.",
+            ),
+            warnings,
+        )
+
+    heuristic = _heuristic_invoice_parse(text)
+    parsed = heuristic
+    if llm is not None:
+        system_prompt = (
+            "You are an invoice parsing assistant. Extract the invoice_number, vendor, invoice_date "
+            "(YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), currency (3-letter code), and "
+            "brief notes from the invoice text. Return null for any field not present."
+        )
+        user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{text[:8000]}"
+        try:
+            llm_parsed = invoke_structured(llm, InvoiceExtractionSchema, system_prompt, user_prompt)
+            parsed = InvoiceExtractionSchema(
+                invoice_number=llm_parsed.invoice_number or heuristic.invoice_number,
+                vendor=llm_parsed.vendor or heuristic.vendor,
+                invoice_date=llm_parsed.invoice_date or heuristic.invoice_date,
+                due_date=llm_parsed.due_date,
+                total_amount=llm_parsed.total_amount if llm_parsed.total_amount is not None else heuristic.total_amount,
+                currency=llm_parsed.currency or "USD",
+                notes=llm_parsed.notes,
+            )
+        except Exception as exc:
+            warnings.append(f"{pdf_path.name}: LLM structured extraction fell back to regex ({exc}).")
+
+    return (
+        InvoiceDocument(
+            invoice_id=invoice_id,
+            filename=pdf_path.name,
+            file_path=str(pdf_path.resolve()),
+            invoice_number=parsed.invoice_number,
+            vendor=parsed.vendor,
+            invoice_date=parse_flexible_date(parsed.invoice_date),
+            due_date=parse_flexible_date(parsed.due_date),
+            total_amount=round(parsed.total_amount, 2) if parsed.total_amount is not None else None,
+            currency=parsed.currency.upper() if parsed.currency else "USD",
+            extraction_method=method,
+            notes=parsed.notes,
+        ),
+        warnings,
+    )
+
+
+def extract_invoices_from_directory(
+    invoices_dir: str | Path,
+    llm: BaseChatModel | None = None,
+) -> tuple[list[InvoiceDocument], list[str]]:
+    """Scan a directory for PDF invoices and extract metadata from each."""
+    directory = Path(invoices_dir)
+    if not directory.exists() or not directory.is_dir():
+        raise FileNotFoundError(f"Invoices directory not found: {directory}")
+
+    pdf_files = sorted(
+        [p for p in directory.rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"],
+        key=lambda p: p.name.lower(),
+    )
+    if not pdf_files:
+        return [], [f"No PDF files found in directory: {directory}"]
+
+    invoices: list[InvoiceDocument] = []
+    all_warnings: list[str] = []
+    for idx, pdf_path in enumerate(pdf_files, start=1):
+        doc, warnings = extract_invoice_from_pdf(pdf_path, f"INV-{idx:03d}", llm=llm)
+        invoices.append(doc)
+        all_warnings.extend(warnings)
+
+    return invoices, all_warnings
