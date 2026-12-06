@@ -40,9 +40,19 @@ ollama pull bonsai-2
 
 ## Usage
 
+### Reconcile a bank statement against invoices
+
 ```bash
 reconcile path/to/bank_statement.xlsx path/to/invoices_dir/
 ```
+
+### Extract data from a single invoice
+
+```bash
+extract-invoice path/to/invoice.pdf
+```
+
+Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--model`, `--base-url`, and `--auto-start-ollama/--no-auto-start-ollama`).
 
 ### Options
 - `--model TEXT` / `OLLAMA_MODEL` env var: Ollama model name (default: `bonsai-2`)

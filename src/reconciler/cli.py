@@ -2,24 +2,70 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Iterator
 
 import typer
+from langchain_core.language_models.chat_models import BaseChatModel
 from rich.console import Console
 
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
-from reconciler.pdf_extractor import extract_invoices_from_directory
-from reconciler.reporter import print_console_report, write_markdown_report
+from reconciler.models import InvoiceDocument
+from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_directory
+from reconciler.reporter import print_console_report, print_invoice_table, write_markdown_report
 
 app = typer.Typer(
     name="reconcile",
     help="Reconcile an Excel bank statement against PDF invoice documents using LangChain + Ollama.",
     add_completion=False,
 )
+
+extract_invoice_app = typer.Typer(
+    name="extract-invoice",
+    help="Extract description, amount, and date from a single PDF invoice document.",
+    add_completion=False,
+)
+
+
+@contextmanager
+def _ollama_session(
+    model: str,
+    base_url: str,
+    auto_start_ollama: bool,
+    console: Console,
+) -> Iterator[tuple[BaseChatModel | None, list[str]]]:
+    """Initialize Ollama (auto-starting locally if configured) and clean up on exit."""
+    llm = create_ollama_llm(model=model, base_url=base_url)
+    startup_warnings: list[str] = []
+    started_proc = None
+
+    if llm is not None:
+        ok, started_proc, ollama_msg = ensure_ollama_running(
+            base_url=base_url,
+            model=model,
+            auto_start=auto_start_ollama,
+        )
+        if started_proc is not None:
+            console.print(f"[green]Started local Ollama server[/green] for [cyan]{base_url}[/cyan].")
+        if ollama_msg:
+            console.print(f"[bold yellow]Warning:[/bold yellow] {ollama_msg}")
+            startup_warnings.append(ollama_msg)
+        if not ok:
+            llm = None
+
+    try:
+        yield llm, startup_warnings
+    finally:
+        if started_proc is not None:
+            started_proc.terminate()
+            try:
+                started_proc.wait(timeout=5)
+            except Exception:
+                started_proc.kill()
 
 
 def run_reconciliation(
@@ -37,25 +83,10 @@ def run_reconciliation(
 ) -> Path:
     """Execute the full reconciliation pipeline and write the Markdown report."""
     out = console or Console()
-    llm = create_ollama_llm(model=model, base_url=base_url)
-
-    startup_warnings: list[str] = []
-    started_proc = None
-    if llm is not None:
-        ok, started_proc, ollama_msg = ensure_ollama_running(
-            base_url=base_url,
-            model=model,
-            auto_start=auto_start_ollama,
-        )
-        if started_proc is not None:
-            out.print(f"[green]Started local Ollama server[/green] for [cyan]{base_url}[/cyan].")
-        if ollama_msg:
-            out.print(f"[bold yellow]Warning:[/bold yellow] {ollama_msg}")
-            startup_warnings.append(ollama_msg)
-        if not ok:
-            llm = None
-
-    try:
+    with _ollama_session(model=model, base_url=base_url, auto_start_ollama=auto_start_ollama, console=out) as (
+        llm,
+        startup_warnings,
+    ):
         out.print(f"[bold]1/3[/bold] Extracting bank transactions from [cyan]{bank_statement}[/cyan]...")
         transactions, txn_warnings = extract_bank_transactions(bank_statement, llm=llm)
 
@@ -80,13 +111,24 @@ def run_reconciliation(
         written_path = write_markdown_report(report, output)
         print_console_report(report, output_path=written_path, console=out)
         return written_path
-    finally:
-        if started_proc is not None:
-            started_proc.terminate()
-            try:
-                started_proc.wait(timeout=5)
-            except Exception:
-                started_proc.kill()
+
+
+def run_extract_invoice(
+    invoice_file: Path,
+    model: str = "bonsai-2",
+    base_url: str = "http://localhost:11434",
+    auto_start_ollama: bool = True,
+    console: Console | None = None,
+) -> InvoiceDocument:
+    """Extract data from a single PDF invoice and print it as a table."""
+    out = console or Console()
+    with _ollama_session(model=model, base_url=base_url, auto_start_ollama=auto_start_ollama, console=out) as (
+        llm,
+        _,
+    ):
+        invoice, warnings = extract_invoice_from_pdf(invoice_file, invoice_id="INV-001", llm=llm)
+        print_invoice_table(invoice, warnings=warnings, console=out)
+        return invoice
 
 
 @app.command()
@@ -144,6 +186,34 @@ def main(
         max_group_size=max_group_size,
         auto_start_ollama=auto_start_ollama,
         verbose=verbose,
+    )
+
+
+@extract_invoice_app.command()
+def extract_invoice(
+    invoice_file: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the PDF invoice file"),
+    ],
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
+    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
+    base_url: Annotated[
+        str,
+        typer.Option("--base-url", help="Ollama server base URL"),
+    ] = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+    auto_start_ollama: Annotated[
+        bool,
+        typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
+    ] = True,
+) -> None:
+    """Extract description, amount, and date from a PDF invoice and print a table."""
+    run_extract_invoice(
+        invoice_file=invoice_file,
+        model=model,
+        base_url=base_url,
+        auto_start_ollama=auto_start_ollama,
     )
 
 

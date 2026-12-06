@@ -30,6 +30,7 @@ dev = [
 
 [project.scripts]
 reconcile = "reconciler.cli:app"
+extract-invoice = "reconciler.cli:extract_invoice_app"
 
 [tool.setuptools.packages.find]
 where = ["src"]

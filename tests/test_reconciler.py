@@ -15,7 +15,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
-from reconciler.cli import app
+from reconciler.cli import app, extract_invoice_app
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.matcher import generate_candidates_for_transaction, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
@@ -389,5 +389,82 @@ def test_ensure_ollama_running_auto_starts_local(monkeypatch: Any) -> None:
     assert ok is True
     assert proc is not None
     assert msg is None
+
+
+def test_extract_invoice_cli_heuristic_table(tmp_path: Path, monkeypatch: Any) -> None:
+    pdf_path = tmp_path / "fatura_parque.pdf"
+    _make_text_pdf(
+        pdf_path,
+        [
+            "AMBI PARQUE LDA",
+            "Fatura-Recibo Nº: FR AMBI2026/30123",
+            "Data de Emissão: 2026-10-21",
+            "Total a Pagar: 1.250,50 EUR",
+        ],
+    )
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+
+    runner = CliRunner()
+    result = runner.invoke(extract_invoice_app, [str(pdf_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Description" in result.output
+    assert "Amount" in result.output
+    assert "Date" in result.output
+    assert "AMBI PARQUE LDA" in result.output
+    assert "1,250.50 EUR" in result.output
+    assert "2026-10-21" in result.output
+
+
+def test_extract_invoice_cli_with_llm(tmp_path: Path, monkeypatch: Any) -> None:
+    pdf_path = tmp_path / "acme_1001.pdf"
+    _make_text_pdf(
+        pdf_path,
+        [
+            "Acme Cloud Inc.",
+            "Invoice Number: INV-1001",
+            "Invoice Date: 2026-01-05",
+            "Total Amount: $1,250.00",
+        ],
+    )
+
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"invoice_number": "INV-1001", "vendor": "Acme Cloud Inc.", '
+                    '"invoice_date": "2026-01-05", "due_date": null, "total_amount": 1250.0, '
+                    '"currency": "USD", "notes": "Cloud hosting"}'
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: fake_llm)
+    monkeypatch.setattr("reconciler.cli.ensure_ollama_running", lambda **kwargs: (True, None, None))
+
+    runner = CliRunner()
+    result = runner.invoke(extract_invoice_app, [str(pdf_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Acme Cloud Inc." in result.output
+    assert "INV-1001" in result.output
+    assert "Cloud hosting" in result.output
+    assert "1,250.00 USD" in result.output
+    assert "2026-01-05" in result.output
+
+
+def test_extract_invoice_table_handles_missing_fields() -> None:
+    from reconciler.reporter import build_invoice_table, format_invoice_description
+
+    inv = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="empty.pdf",
+        file_path="/tmp/empty.pdf",
+    )
+    assert format_invoice_description(inv) == "empty.pdf"
+    table = build_invoice_table(inv)
+    assert [col.header for col in table.columns] == ["Description", "Amount", "Date"]
+
 
 

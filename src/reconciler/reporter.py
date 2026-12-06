@@ -8,7 +8,53 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from reconciler.models import ReconciliationReport, TransactionMatch
+from reconciler.models import InvoiceDocument, ReconciliationReport, TransactionMatch
+
+
+def format_invoice_description(invoice: InvoiceDocument) -> str:
+    """Build a human-readable description from extracted invoice fields."""
+    parts: list[str] = []
+    if invoice.vendor:
+        parts.append(invoice.vendor.strip())
+    if invoice.invoice_number:
+        parts.append(invoice.invoice_number.strip())
+    if invoice.notes:
+        parts.append(invoice.notes.strip())
+    return " - ".join(parts) if parts else invoice.filename
+
+
+def build_invoice_table(invoice: InvoiceDocument) -> Table:
+    """Build a Rich table with Description, Amount, and Date for an extracted invoice."""
+    table = Table(title=f"Extracted Invoice Data: {invoice.filename}")
+    table.add_column("Description")
+    table.add_column("Amount", justify="right", no_wrap=True)
+    table.add_column("Date", no_wrap=True)
+
+    amount_str = (
+        f"{invoice.total_amount:,.2f} {invoice.currency}"
+        if invoice.total_amount is not None
+        else "—"
+    )
+    table.add_row(
+        format_invoice_description(invoice),
+        amount_str,
+        str(invoice.invoice_date or "—"),
+    )
+    return table
+
+
+def print_invoice_table(
+    invoice: InvoiceDocument,
+    warnings: list[str] | None = None,
+    console: Console | None = None,
+) -> Table:
+    """Print an extracted invoice table (and any warnings) to the terminal."""
+    out = console or Console()
+    table = build_invoice_table(invoice)
+    out.print(table)
+    for warning in warnings or []:
+        out.print(f"[bold yellow]Warning:[/bold yellow] {warning}")
+    return table
 
 
 def _escape_md(value: object) -> str:
