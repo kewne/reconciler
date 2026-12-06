@@ -24,7 +24,10 @@ class StatementColumnMapping(BaseModel):
     credit_col: str | None = Field(default=None, description="Credit / deposit column, if separate")
     reference_col: str | None = Field(default=None, description="Reference, check number, or transaction ID column")
     currency_col: str | None = Field(default=None, description="Currency column if present")
-    default_currency: str = Field(default="USD", description="Default 3-letter currency code for the statement")
+    default_currency: str | None = Field(
+        default=None,
+        description="Default 3-letter currency code for the statement, if identifiable",
+    )
 
 
 def _find_header_row(df_raw: pd.DataFrame) -> int:
@@ -76,55 +79,82 @@ def _find_header_row(df_raw: pd.DataFrame) -> int:
 def _heuristic_column_mapping(columns: list[str]) -> StatementColumnMapping:
     """Fallback column mapper based on common bank statement header names (EN/PT)."""
     lowered = {col: col.strip().lower() for col in columns}
+    used: set[str] = set()
 
-    def pick(*candidates: str) -> str | None:
+    def pick(*candidates: str, exclude_substrings: tuple[str, ...] = ()) -> str | None:
+        def eligible(col: str, low: str) -> bool:
+            return col not in used and not any(ex in low for ex in exclude_substrings)
+
         for cand in candidates:
             for col, low in lowered.items():
-                if cand == low:
+                if eligible(col, low) and cand == low:
+                    used.add(col)
                     return col
         for cand in candidates:
             for col, low in lowered.items():
-                if cand in low:
+                if eligible(col, low) and cand in low:
+                    used.add(col)
                     return col
         return None
 
+    date_col = pick(
+        "transaction date",
+        "posting date",
+        "post date",
+        "data operação",
+        "data operacao",
+        "data mov.",
+        "data mov",
+        "data movimento",
+        "data valor",
+        "data",
+        "date",
+    )
+    description_col = pick(
+        "description",
+        "descrição",
+        "descricao",
+        "descritivo",
+        "memo",
+        "details",
+        "payee",
+        "merchant",
+        "narrative",
+        "movimento",
+    )
+    debit_col = pick("debit", "débito", "debito", "withdrawal", "payment", "outflow", "saída", "saida")
+    credit_col = pick("credit", "crédito", "credito", "deposit", "inflow", "entrada")
+    amount_col = pick(
+        "amount",
+        "net amount",
+        "montante",
+        "valor",
+        "importância",
+        "importancia",
+        "value",
+        exclude_substrings=("data", "date"),
+    )
+    reference_col = pick(
+        "reference",
+        "referência",
+        "referencia",
+        "ref",
+        "check",
+        "documento",
+        "doc",
+        "transaction id",
+        "txn id",
+    )
+    currency_col = pick("currency", "moeda", "divisa", "ccy")
+
     return StatementColumnMapping(
-        date_col=pick(
-            "transaction date",
-            "posting date",
-            "post date",
-            "data mov.",
-            "data mov",
-            "data movimento",
-            "data valor",
-            "data",
-            "date",
-        ),
-        description_col=pick(
-            "description",
-            "descrição",
-            "descricao",
-            "descritivo",
-            "memo",
-            "details",
-            "payee",
-            "merchant",
-            "narrative",
-            "movimento",
-        ),
-        amount_col=pick(
-            "amount",
-            "net amount",
-            "montante",
-            "valor",
-            "importância",
-            "importancia",
-            "value",
-        ),
-        debit_col=pick("debit", "débito", "debito", "withdrawal", "payment", "outflow", "saída", "saida"),
-        credit_col=pick("credit", "crédito", "credito", "deposit", "inflow", "entrada"),
-        reference_col=pick("reference", "referência", "referencia", "ref", "check", "documento", "doc", "transaction id", "txn id"),
-        currency_col=pick("currency", "moeda", "divisa", "ccy"),
+        date_col=date_col,
+        description_col=description_col,
+        amount_col=amount_col,
+        debit_col=debit_col,
+        credit_col=credit_col,
+        reference_col=reference_col,
+        currency_col=currency_col,
     )
 
 
@@ -149,15 +179,33 @@ def _infer_column_mapping(llm: BaseChatModel | None, df: pd.DataFrame) -> Statem
         mapping = invoke_structured(llm, StatementColumnMapping, system_prompt, user_prompt)
         # Validate that returned column names actually exist in df
         col_set = set(columns)
+
+        def valid(col: str | None) -> str | None:
+            return col if col in col_set else None
+
+        amount_col = valid(mapping.amount_col)
+        debit_col = valid(mapping.debit_col)
+        credit_col = valid(mapping.credit_col)
+        if not amount_col and not debit_col and not credit_col:
+            amount_col = heuristic.amount_col
+            debit_col = heuristic.debit_col
+            credit_col = heuristic.credit_col
+
+        inferred_currency = (
+            mapping.default_currency.strip().upper()
+            if mapping.default_currency and mapping.default_currency.strip()
+            else None
+        )
+
         return StatementColumnMapping(
-            date_col=mapping.date_col if mapping.date_col in col_set else heuristic.date_col,
-            description_col=mapping.description_col if mapping.description_col in col_set else heuristic.description_col,
-            amount_col=mapping.amount_col if mapping.amount_col in col_set else heuristic.amount_col,
-            debit_col=mapping.debit_col if mapping.debit_col in col_set else heuristic.debit_col,
-            credit_col=mapping.credit_col if mapping.credit_col in col_set else heuristic.credit_col,
-            reference_col=mapping.reference_col if mapping.reference_col in col_set else heuristic.reference_col,
-            currency_col=mapping.currency_col if mapping.currency_col in col_set else heuristic.currency_col,
-            default_currency=mapping.default_currency or "USD",
+            date_col=valid(mapping.date_col) or heuristic.date_col,
+            description_col=valid(mapping.description_col) or heuristic.description_col,
+            amount_col=amount_col,
+            debit_col=debit_col,
+            credit_col=credit_col,
+            reference_col=valid(mapping.reference_col) if mapping.reference_col is not None else None,
+            currency_col=valid(mapping.currency_col) if mapping.currency_col is not None else None,
+            default_currency=inferred_currency,
         )
     except Exception:
         return heuristic
@@ -166,11 +214,18 @@ def _infer_column_mapping(llm: BaseChatModel | None, df: pd.DataFrame) -> Statem
 def extract_bank_transactions(
     excel_path: str | Path,
     llm: BaseChatModel | None = None,
+    default_currency: str | None = None,
 ) -> tuple[list[BankTransaction], list[str]]:
     """Load an Excel bank statement and return normalized BankTransaction records and warnings."""
     path = Path(excel_path)
     if not path.exists():
         raise FileNotFoundError(f"Bank statement file not found: {path}")
+
+    fallback_currency = (
+        default_currency.strip().upper()
+        if default_currency and default_currency.strip()
+        else None
+    )
 
     warnings: list[str] = []
     excel_file = pd.ExcelFile(path)
@@ -225,7 +280,7 @@ def extract_bank_transactions(
                 if parsed is not None:
                     raw_amount = parsed
                     direction = "debit" if parsed < 0 else "credit" if parsed > 0 else "unknown"
-            else:
+            if raw_amount is None and (mapping.debit_col or mapping.credit_col):
                 debit_val = parse_flexible_amount(raw_dict.get(mapping.debit_col)) if mapping.debit_col else None
                 credit_val = parse_flexible_amount(raw_dict.get(mapping.credit_col)) if mapping.credit_col else None
                 if debit_val is not None and debit_val != 0:
@@ -242,7 +297,8 @@ def extract_bank_transactions(
 
             ref_val = raw_dict.get(mapping.reference_col) if mapping.reference_col else None
             ccy_val = raw_dict.get(mapping.currency_col) if mapping.currency_col else None
-            currency = str(ccy_val).strip().upper() if ccy_val else mapping.default_currency
+            row_currency = str(ccy_val).strip().upper() if ccy_val is not None and str(ccy_val).strip() else None
+            currency = row_currency or mapping.default_currency or fallback_currency
 
             all_transactions.append(
                 BankTransaction(

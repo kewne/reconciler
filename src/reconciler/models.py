@@ -20,7 +20,7 @@ class BankTransaction(BaseModel):
         default="unknown",
         description="Whether this row is an outgoing payment (debit) or incoming receipt (credit)",
     )
-    currency: str = Field(default="USD", description="3-letter currency code if known")
+    currency: str | None = Field(default=None, description="3-letter currency code if known")
     reference: str | None = Field(default=None, description="Reference or check number if present")
     raw_row: dict[str, Any] = Field(default_factory=dict, description="Original Excel row values")
 

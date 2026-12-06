@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import re
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -18,6 +20,8 @@ from pydantic import BaseModel, Field
 
 from reconciler.llm import invoke_structured, parse_flexible_amount, parse_flexible_date
 from reconciler.models import InvoiceDocument
+
+logger = logging.getLogger(__name__)
 
 
 class InvoiceExtractionSchema(BaseModel):
@@ -152,6 +156,7 @@ def extract_invoice_from_pdf(
     llm: BaseChatModel | None = None,
 ) -> tuple[InvoiceDocument, list[str]]:
     """Extract an InvoiceDocument from a single PDF file."""
+    logger.info("Extracting PDF invoice: %s", pdf_path)
     warnings: list[str] = []
     method: Literal["text", "ocr", "vision", "failed"] = "text"
 
@@ -236,6 +241,7 @@ def extract_invoice_from_pdf(
 def extract_invoices_from_directory(
     invoices_dir: str | Path,
     llm: BaseChatModel | None = None,
+    on_file: Callable[[Path, int, int], None] | None = None,
 ) -> tuple[list[InvoiceDocument], list[str]]:
     """Scan a directory for PDF invoices and extract metadata from each."""
     directory = Path(invoices_dir)
@@ -251,7 +257,10 @@ def extract_invoices_from_directory(
 
     invoices: list[InvoiceDocument] = []
     all_warnings: list[str] = []
+    total = len(pdf_files)
     for idx, pdf_path in enumerate(pdf_files, start=1):
+        if on_file is not None:
+            on_file(pdf_path, idx, total)
         doc, warnings = extract_invoice_from_pdf(pdf_path, f"INV-{idx:03d}", llm=llm)
         invoices.append(doc)
         all_warnings.extend(warnings)

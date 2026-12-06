@@ -8,7 +8,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from reconciler.models import InvoiceDocument, ReconciliationReport, TransactionMatch
+from reconciler.models import BankTransaction, InvoiceDocument, ReconciliationReport, TransactionMatch
+
+
+def _format_amount(amount: float | None, currency: str | None) -> str:
+    """Format a monetary amount with an optional currency code."""
+    if amount is None:
+        return "—"
+    return f"{amount:,.2f} {currency}" if currency else f"{amount:,.2f}"
 
 
 def format_invoice_description(invoice: InvoiceDocument) -> str:
@@ -52,6 +59,53 @@ def print_invoice_table(
     out = console or Console()
     table = build_invoice_table(invoice)
     out.print(table)
+    for warning in warnings or []:
+        out.print(f"[bold yellow]Warning:[/bold yellow] {warning}")
+    return table
+
+
+def build_transactions_table(
+    transactions: list[BankTransaction],
+    source_name: str | None = None,
+) -> Table:
+    """Build a Rich table for extracted bank statement transactions."""
+    title = (
+        f"Extracted Bank Transactions: {source_name}"
+        if source_name
+        else "Extracted Bank Transactions"
+    )
+    table = Table(title=title)
+    table.add_column("Txn ID", style="cyan", no_wrap=True)
+    table.add_column("Date", no_wrap=True)
+    table.add_column("Description")
+    table.add_column("Amount", justify="right", no_wrap=True)
+    table.add_column("Direction", no_wrap=True)
+    table.add_column("Reference", no_wrap=True)
+
+    for txn in transactions:
+        table.add_row(
+            txn.transaction_id,
+            str(txn.transaction_date or "—"),
+            txn.description,
+            _format_amount(txn.amount, txn.currency),
+            txn.direction,
+            txn.reference or "—",
+        )
+    return table
+
+
+def print_transactions_table(
+    transactions: list[BankTransaction],
+    source_name: str | None = None,
+    warnings: list[str] | None = None,
+    console: Console | None = None,
+) -> Table:
+    """Print an extracted bank transactions table (and any warnings) to the terminal."""
+    out = console or Console()
+    table = build_transactions_table(transactions, source_name=source_name)
+    out.print(table)
+    if not transactions:
+        out.print("[yellow]No bank transactions were extracted.[/yellow]")
     for warning in warnings or []:
         out.print(f"[bold yellow]Warning:[/bold yellow] {warning}")
     return table
@@ -110,7 +164,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
             f"| {_escape_md(txn.transaction_id)} "
             f"| {_escape_md(txn.transaction_date)} "
             f"| {_escape_md(txn.description)} "
-            f"| {txn.amount:,.2f} {txn.currency} "
+            f"| {_format_amount(txn.amount, txn.currency)} "
             f"| {_escape_md(status)} "
             f"| {_escape_md(doc_names)} "
             f"| {_escape_md(inv_nums)} "
@@ -133,7 +187,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
                 f"| {_escape_md(txn.transaction_id)} "
                 f"| {_escape_md(txn.transaction_date)} "
                 f"| {_escape_md(txn.description)} "
-                f"| {txn.amount:,.2f} {txn.currency} "
+                f"| {_format_amount(txn.amount, txn.currency)} "
                 f"| {_escape_md(txn.direction)} "
                 f"| {_escape_md(txn.reference)} |"
             )
@@ -217,7 +271,7 @@ def print_console_report(
             txn.transaction_id,
             str(txn.transaction_date or "—"),
             txn.description,
-            f"{txn.amount:,.2f} {txn.currency}",
+            _format_amount(txn.amount, txn.currency),
             docs,
         )
     out.print(txn_table)
@@ -233,7 +287,7 @@ def print_console_report(
                 txn.transaction_id,
                 str(txn.transaction_date or "—"),
                 txn.description,
-                f"{txn.amount:,.2f} {txn.currency}",
+                _format_amount(txn.amount, txn.currency),
             )
         out.print(unmatched_txn_table)
 

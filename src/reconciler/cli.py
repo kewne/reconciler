@@ -10,13 +10,19 @@ from typing import Annotated, Iterator
 import typer
 from langchain_core.language_models.chat_models import BaseChatModel
 from rich.console import Console
+from rich.markup import escape
 
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
-from reconciler.models import InvoiceDocument
+from reconciler.models import BankTransaction, InvoiceDocument
 from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_directory
-from reconciler.reporter import print_console_report, print_invoice_table, write_markdown_report
+from reconciler.reporter import (
+    print_console_report,
+    print_invoice_table,
+    print_transactions_table,
+    write_markdown_report,
+)
 
 app = typer.Typer(
     name="reconcile",
@@ -27,6 +33,12 @@ app = typer.Typer(
 extract_invoice_app = typer.Typer(
     name="extract-invoice",
     help="Extract description, amount, and date from a single PDF invoice document.",
+    add_completion=False,
+)
+
+extract_statement_app = typer.Typer(
+    name="extract-statement",
+    help="Extract transactions from an Excel bank statement.",
     add_completion=False,
 )
 
@@ -77,6 +89,7 @@ def run_reconciliation(
     amount_tolerance: float = 0.01,
     date_window_days: int = 14,
     max_group_size: int = 5,
+    default_currency: str | None = None,
     auto_start_ollama: bool = True,
     verbose: bool = False,
     console: Console | None = None,
@@ -88,10 +101,20 @@ def run_reconciliation(
         startup_warnings,
     ):
         out.print(f"[bold]1/3[/bold] Extracting bank transactions from [cyan]{bank_statement}[/cyan]...")
-        transactions, txn_warnings = extract_bank_transactions(bank_statement, llm=llm)
+        transactions, txn_warnings = extract_bank_transactions(
+            bank_statement,
+            llm=llm,
+            default_currency=default_currency,
+        )
 
         out.print(f"[bold]2/3[/bold] Extracting PDF invoices from [cyan]{invoices_dir}[/cyan]...")
-        invoices, inv_warnings = extract_invoices_from_directory(invoices_dir, llm=llm)
+        invoices, inv_warnings = extract_invoices_from_directory(
+            invoices_dir,
+            llm=llm,
+            on_file=lambda pdf_path, idx, total: out.print(
+                f"  ({idx}/{total}) Extracting [cyan]{escape(pdf_path.name)}[/cyan]..."
+            ),
+        )
 
         out.print(f"[bold]3/3[/bold] Reconciling {len(transactions)} transactions with {len(invoices)} invoices using [cyan]{model}[/cyan]...")
         report = reconcile(
@@ -126,9 +149,38 @@ def run_extract_invoice(
         llm,
         _,
     ):
+        out.print(f"Extracting PDF invoice [cyan]{escape(invoice_file.name)}[/cyan]...")
         invoice, warnings = extract_invoice_from_pdf(invoice_file, invoice_id="INV-001", llm=llm)
         print_invoice_table(invoice, warnings=warnings, console=out)
         return invoice
+
+
+def run_extract_statement(
+    bank_statement: Path,
+    model: str = "bonsai-2",
+    base_url: str = "http://localhost:11434",
+    default_currency: str | None = None,
+    auto_start_ollama: bool = True,
+    console: Console | None = None,
+) -> list[BankTransaction]:
+    """Extract transactions from an Excel bank statement and print them as a table."""
+    out = console or Console()
+    with _ollama_session(model=model, base_url=base_url, auto_start_ollama=auto_start_ollama, console=out) as (
+        llm,
+        _,
+    ):
+        transactions, warnings = extract_bank_transactions(
+            bank_statement,
+            llm=llm,
+            default_currency=default_currency,
+        )
+        print_transactions_table(
+            transactions,
+            source_name=bank_statement.name,
+            warnings=warnings,
+            console=out,
+        )
+        return transactions
 
 
 @app.command()
@@ -165,6 +217,13 @@ def main(
         int,
         typer.Option("--max-group-size", help="Maximum number of invoices in a 1-to-many match"),
     ] = 5,
+    default_currency: Annotated[
+        str | None,
+        typer.Option(
+            "--default-currency",
+            help="Fallback 3-letter currency code (e.g. EUR, USD) when the bank statement has no currency",
+        ),
+    ] = None,
     auto_start_ollama: Annotated[
         bool,
         typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
@@ -184,6 +243,7 @@ def main(
         amount_tolerance=amount_tolerance,
         date_window_days=date_window_days,
         max_group_size=max_group_size,
+        default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,
         verbose=verbose,
     )
@@ -213,6 +273,42 @@ def extract_invoice(
         invoice_file=invoice_file,
         model=model,
         base_url=base_url,
+        auto_start_ollama=auto_start_ollama,
+    )
+
+
+@extract_statement_app.command()
+def extract_statement(
+    bank_statement: Annotated[
+        Path,
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx/.xls)"),
+    ],
+    model: Annotated[
+        str,
+        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
+    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
+    base_url: Annotated[
+        str,
+        typer.Option("--base-url", help="Ollama server base URL"),
+    ] = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+    default_currency: Annotated[
+        str | None,
+        typer.Option(
+            "--default-currency",
+            help="Fallback 3-letter currency code (e.g. EUR, USD) when the bank statement has no currency",
+        ),
+    ] = None,
+    auto_start_ollama: Annotated[
+        bool,
+        typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
+    ] = True,
+) -> None:
+    """Extract transactions from an Excel bank statement and print a table."""
+    run_extract_statement(
+        bank_statement=bank_statement,
+        model=model,
+        base_url=base_url,
+        default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,
     )
 

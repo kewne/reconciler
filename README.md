@@ -54,6 +54,14 @@ extract-invoice path/to/invoice.pdf
 
 Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--model`, `--base-url`, and `--auto-start-ollama/--no-auto-start-ollama`).
 
+### Extract transactions from a bank statement
+
+```bash
+extract-statement path/to/bank_statement.xlsx
+```
+
+Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`, `Amount`, `Direction`, and `Reference`) using the same extraction pipeline as `reconcile` (supports `--model`, `--base-url`, `--default-currency`, and `--auto-start-ollama/--no-auto-start-ollama`).
+
 ### Options
 - `--model TEXT` / `OLLAMA_MODEL` env var: Ollama model name (default: `bonsai-2`)
 - `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)
@@ -61,6 +69,7 @@ Prints a table with the extracted `Description`, `Amount`, and `Date` using the 
 - `--amount-tolerance FLOAT`: Allowed amount difference for matching (default: `0.01`)
 - `--date-window-days INT`: Preferred date window in days between invoice and bank transaction (default: `14`)
 - `--max-group-size INT`: Maximum number of invoices combined in a 1-to-many match (default: `5`)
+- `--default-currency TEXT`: Fallback 3-letter currency code (e.g. `EUR`, `USD`) when the bank statement has no currency
 - `--verbose`: Show detailed extraction and agent reasoning logs
 
 ## Running Tests

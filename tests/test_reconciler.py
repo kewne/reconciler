@@ -15,7 +15,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
-from reconciler.cli import app, extract_invoice_app
+from reconciler.cli import app, extract_invoice_app, extract_statement_app
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.matcher import generate_candidates_for_transaction, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
@@ -450,6 +450,189 @@ def test_extract_invoice_table_handles_missing_fields() -> None:
     assert [col.header for col in table.columns] == ["Description", "Amount", "Date"]
 
 
+def test_extract_statement_cli_heuristic_table(tmp_path: Path, monkeypatch: Any) -> None:
+    excel_path = tmp_path / "statement.xlsx"
+    rows = [
+        ["Bank Statement", None, None, None, None],
+        ["Posting Date", "Description", "Debit", "Credit", "Reference"],
+        ["2026-01-10", "ACH Payment Acme Cloud", "$1,250.00", None, "REF-1001"],
+        ["2026-01-15", "Customer Deposit", None, "$5,000.00", None],
+        ["", "Total", "$1,250.00", "$5,000.00", None],
+    ]
+    pd.DataFrame(rows).to_excel(excel_path, index=False, header=False)
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+
+    runner = CliRunner()
+    result = runner.invoke(extract_statement_app, [str(excel_path)], env={"COLUMNS": "120"})
+
+    assert result.exit_code == 0, result.output
+    assert "Txn ID" in result.output
+    assert "Description" in result.output
+    assert "Amount" in result.output
+    assert "Direction" in result.output
+    assert "Reference" in result.output
+    assert "TXN-001" in result.output
+    assert "ACH Payment Acme Cloud" in result.output
+    assert "1,250.00" in result.output
+    assert "USD" not in result.output
+    assert "None" not in result.output
+    assert "REF-1001" in result.output
+    assert "TXN-002" in result.output
+    assert "5,000.00" in result.output
+
+
+def test_extract_statement_default_currency_option(tmp_path: Path, monkeypatch: Any) -> None:
+    excel_path = tmp_path / "statement.xlsx"
+    rows = [
+        ["Posting Date", "Description", "Debit", "Credit"],
+        ["2026-01-10", "ACH Payment Acme Cloud", "1,250.00", None],
+        ["2026-01-15", "Customer Deposit", None, "5,000.00"],
+    ]
+    pd.DataFrame(rows).to_excel(excel_path, index=False, header=False)
+
+    # Without fallback, currency remains None
+    txns_no_ccy, _ = extract_bank_transactions(excel_path, llm=None)
+    assert all(t.currency is None for t in txns_no_ccy)
+
+    # With fallback, currency is normalized to uppercase
+    txns_eur, _ = extract_bank_transactions(excel_path, llm=None, default_currency="eur")
+    assert all(t.currency == "EUR" for t in txns_eur)
+
+    # Explicit currency column overrides fallback
+    excel_with_ccy = tmp_path / "statement_with_ccy.xlsx"
+    pd.DataFrame(
+        [
+            {"Date": "2026-01-10", "Description": "GBP Wire", "Amount": -100.00, "Currency": "gbp"},
+            {"Date": "2026-01-11", "Description": "Fallback Row", "Amount": -50.00, "Currency": None},
+        ]
+    ).to_excel(excel_with_ccy, index=False)
+    txns_mixed, _ = extract_bank_transactions(excel_with_ccy, llm=None, default_currency="eur")
+    assert txns_mixed[0].currency == "GBP"
+    assert txns_mixed[1].currency == "EUR"
+
+    # CLI option on extract-statement
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+    runner = CliRunner()
+    result = runner.invoke(
+        extract_statement_app,
+        [str(excel_path), "--default-currency", "eur"],
+        env={"COLUMNS": "120"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "1,250.00 EUR" in result.output
+    assert "5,000.00 EUR" in result.output
+
+    # CLI option on reconcile
+    inv_dir = tmp_path / "pdfs"
+    inv_dir.mkdir()
+    _make_text_pdf(inv_dir / "inv.pdf", ["Acme Cloud", "Total: 1,250.00 EUR"])
+    out_report = tmp_path / "report.md"
+    rec_result = runner.invoke(
+        app,
+        [str(excel_path), str(inv_dir), "--default-currency", "EUR", "--output", str(out_report)],
+    )
+    assert rec_result.exit_code == 0, rec_result.output
+    content = out_report.read_text(encoding="utf-8")
+    assert "1,250.00 EUR" in content
+    assert "5,000.00 EUR" in content
+
+
+def test_extract_statement_cli_with_llm(tmp_path: Path, monkeypatch: Any) -> None:
+    excel_path = tmp_path / "custom_headers.xlsx"
+    pd.DataFrame(
+        [
+            {"ColA": "2026-10-14", "ColB": "COMPRA VIA VERDE", "ColC": "-19,00", "ColD": "VV-42"},
+        ]
+    ).to_excel(excel_path, index=False)
+
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"date_col": "ColA", "description_col": "ColB", "amount_col": "ColC", '
+                    '"debit_col": null, "credit_col": null, "reference_col": "ColD", '
+                    '"currency_col": null, "default_currency": "EUR"}'
+                )
+            )
+        ]
+    )
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: fake_llm)
+    monkeypatch.setattr("reconciler.cli.ensure_ollama_running", lambda **kwargs: (True, None, None))
+
+    runner = CliRunner()
+    result = runner.invoke(extract_statement_app, [str(excel_path)], env={"COLUMNS": "120"})
+
+    assert result.exit_code == 0, result.output
+    assert fake_llm._idx == 1
+    assert "COMPRA VIA VERDE" in result.output
+    assert "19.00 EUR" in result.output
+    assert "2026-10-14" in result.output
+    assert "VV-42" in result.output
+
+
+def test_build_transactions_table_handles_missing_fields() -> None:
+    from reconciler.reporter import build_transactions_table
+
+    txn = BankTransaction(
+        transaction_id="TXN-001",
+        description="Unknown item",
+        amount=42.5,
+        raw_amount=-42.5,
+        direction="debit",
+    )
+    table = build_transactions_table([txn], source_name="empty.xlsx")
+    assert [col.header for col in table.columns] == [
+        "Txn ID",
+        "Date",
+        "Description",
+        "Amount",
+        "Direction",
+        "Reference",
+    ]
+    assert table.row_count == 1
+
+
+def test_extract_bank_transactions_data_valor_with_debit_credit(tmp_path: Path) -> None:
+    excel_path = tmp_path / "extrato_pt.xlsx"
+    rows = [
+        ["Conta:", "000123", None, None, None],
+        ["Data Operação", "Data Valor", "Descrição", "Débito", "Crédito"],
+        ["2026-10-27", "2026-10-27", "COBRANCA VIA VERDE", 3.90, "-"],
+        ["2026-10-08", "2026-10-08", "TRF CRED SEPA+", "-", 7750.00],
+    ]
+    pd.DataFrame(rows).to_excel(excel_path, index=False, header=False)
+
+    # Heuristic path must not bind 'Data Valor' as amount_col
+    txns, warnings = extract_bank_transactions(excel_path, llm=None)
+    assert warnings == []
+    assert len(txns) == 2
+    assert txns[0].transaction_date == date(2026, 10, 27)
+    assert txns[0].amount == 3.90
+    assert txns[0].direction == "debit"
+    assert txns[1].amount == 7750.00
+    assert txns[1].direction == "credit"
+
+    # LLM path returning amount_col=null must not overwrite with heuristic amount_col
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"date_col": "Data Operação", "description_col": "Descrição", "amount_col": null, '
+                    '"debit_col": "Débito", "credit_col": "Crédito", "reference_col": null, '
+                    '"currency_col": null, "default_currency": "EUR"}'
+                )
+            )
+        ]
+    )
+    llm_txns, llm_warnings = extract_bank_transactions(excel_path, llm=fake_llm)
+    assert llm_warnings == []
+    assert len(llm_txns) == 2
+    assert llm_txns[0].currency == "EUR"
+    assert llm_txns[0].amount == 3.90
+    assert llm_txns[1].amount == 7750.00
+
+
 def test_create_ollama_llm_disables_reasoning_and_bounds_context() -> None:
     from reconciler.llm import create_ollama_llm
 
@@ -516,6 +699,55 @@ def test_prepare_invoice_text_preserves_head_and_tail() -> None:
     assert "ACME CORP" in compacted
     assert "Total Due: 1,999.00 EUR" in compacted
     assert "\n...\n" in compacted
+
+
+def test_extract_invoices_logs_each_file(tmp_path: Path, caplog: Any) -> None:
+    import logging
+
+    inv_dir = tmp_path / "invoices"
+    inv_dir.mkdir()
+    _make_text_pdf(inv_dir / "alpha.pdf", ["Alpha Corp", "Total: $10.00"])
+    _make_text_pdf(inv_dir / "beta.pdf", ["Beta Corp", "Total: $20.00"])
+
+    seen: list[tuple[str, int, int]] = []
+    with caplog.at_level(logging.INFO, logger="reconciler.pdf_extractor"):
+        extract_invoices_from_directory(
+            inv_dir,
+            llm=None,
+            on_file=lambda path, idx, total: seen.append((path.name, idx, total)),
+        )
+
+    assert seen == [("alpha.pdf", 1, 2), ("beta.pdf", 2, 2)]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("alpha.pdf" in msg for msg in messages)
+    assert any("beta.pdf" in msg for msg in messages)
+
+
+def test_cli_logs_each_extracted_pdf_file(tmp_path: Path, monkeypatch: Any) -> None:
+    excel_path = tmp_path / "bank.xlsx"
+    pd.DataFrame([{"Date": "2026-01-10", "Description": "Acme", "Amount": -100.00}]).to_excel(
+        excel_path, index=False
+    )
+
+    inv_dir = tmp_path / "pdfs"
+    inv_dir.mkdir()
+    pdf_a = inv_dir / "first_invoice.pdf"
+    pdf_b = inv_dir / "second_invoice.pdf"
+    _make_text_pdf(pdf_a, ["Acme", "Total: $100.00"])
+    _make_text_pdf(pdf_b, ["Other", "Total: $50.00"])
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+    runner = CliRunner()
+
+    rec_result = runner.invoke(app, [str(excel_path), str(inv_dir), "--output", str(tmp_path / "out.md")])
+    assert rec_result.exit_code == 0, rec_result.output
+    assert "(1/2) Extracting first_invoice.pdf..." in rec_result.output
+    assert "(2/2) Extracting second_invoice.pdf..." in rec_result.output
+
+    single_result = runner.invoke(extract_invoice_app, [str(pdf_a)])
+    assert single_result.exit_code == 0, single_result.output
+    assert "Extracting PDF invoice first_invoice.pdf..." in single_result.output
+
 
 
 
