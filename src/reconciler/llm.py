@@ -107,12 +107,16 @@ def create_ollama_llm(
     model: str = "bonsai-2",
     base_url: str = "http://localhost:11434",
     temperature: float = 0.0,
+    reasoning: bool = False,
+    num_ctx: int = 4096,
 ) -> ChatOllama:
     """Create a configured ChatOllama instance."""
     return ChatOllama(
         model=model,
         base_url=base_url,
         temperature=temperature,
+        reasoning=reasoning,
+        num_ctx=num_ctx,
     )
 
 
@@ -137,20 +141,36 @@ def invoke_structured(
 ) -> T:
     """Invoke a chat model and parse output into a Pydantic schema.
 
-    Tries LangChain's `with_structured_output` first, and falls back to
-    prompted JSON extraction if the model or provider rejects structured mode.
+    Uses LangChain's `with_structured_output(..., include_raw=True)` first so
+    that if schema parsing fails on a returned message, JSON can be extracted
+    from the raw response without making a second LLM call. Falls back to
+    prompted JSON extraction only when structured output is unsupported or fails
+    to produce a parseable response.
     """
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_prompt),
     ]
     try:
-        structured_llm = llm.with_structured_output(schema)
+        structured_llm = llm.with_structured_output(schema, include_raw=True)
         result = structured_llm.invoke(messages)
         if isinstance(result, schema):
             return result
         if isinstance(result, dict):
-            return schema.model_validate(result)
+            if "parsed" in result or "raw" in result:
+                parsed = result.get("parsed")
+                if isinstance(parsed, schema):
+                    return parsed
+                if isinstance(parsed, dict):
+                    return schema.model_validate(parsed)
+                raw = result.get("raw")
+                if raw is not None:
+                    raw_content = raw.content if hasattr(raw, "content") else raw
+                    content_str = raw_content if isinstance(raw_content, str) else str(raw_content)
+                    if content_str.strip():
+                        return schema.model_validate(extract_json_from_text(content_str))
+            else:
+                return schema.model_validate(result)
     except Exception:
         pass
 

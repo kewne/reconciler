@@ -89,6 +89,19 @@ def _vision_extract_text(llm: BaseChatModel, png_pages: list[bytes]) -> str:
     return response.content if isinstance(response.content, str) else str(response.content)
 
 
+def _prepare_invoice_text(text: str, max_chars: int = 3500) -> str:
+    """Normalize whitespace and keep head + tail sections for long invoices."""
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+    compact = "\n".join(line for line in lines if line)
+    if len(compact) <= max_chars:
+        return compact
+    marker = "\n...\n"
+    budget = max_chars - len(marker)
+    head_len = int(budget * 0.6)
+    tail_len = budget - head_len
+    return f"{compact[:head_len].rstrip()}{marker}{compact[-tail_len:].lstrip()}"
+
+
 def _heuristic_invoice_parse(text: str) -> InvoiceExtractionSchema:
     """Regex-based fallback for common invoice fields (EN/PT) when LLM extraction is unavailable."""
     inv_match = re.search(
@@ -187,7 +200,7 @@ def extract_invoice_from_pdf(
             "(YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), currency (3-letter code), and "
             "brief notes from the invoice text. Return null for any field not present."
         )
-        user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{text[:8000]}"
+        user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{_prepare_invoice_text(text)}"
         try:
             llm_parsed = invoke_structured(llm, InvoiceExtractionSchema, system_prompt, user_prompt)
             parsed = InvoiceExtractionSchema(

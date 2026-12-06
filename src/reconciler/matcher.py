@@ -1,4 +1,4 @@
-"""Candidate generation and LangChain + Ollama reconciliation agent."""
+"""Candidate generation and single-shot LangChain + Ollama reconciliation."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ import re
 from typing import Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from reconciler.llm import invoke_structured
@@ -216,124 +214,13 @@ def reconcile(
         matched_inv_ids.update(invoice_ids)
         return f"Recorded {match_type} match: {transaction_id} -> {invoice_ids} ({conf})."
 
-    @tool
-    def list_unmatched_transactions() -> str:
-        """List all bank transactions that have not yet been matched to an invoice."""
-        remaining = [
-            {
-                "transaction_id": t.transaction_id,
-                "date": str(t.transaction_date) if t.transaction_date else None,
-                "description": t.description,
-                "amount": t.amount,
-                "direction": t.direction,
-                "reference": t.reference,
-            }
-            for t in transactions
-            if t.transaction_id not in matched_txn_ids
-        ]
-        return json.dumps(remaining)
-
-    @tool
-    def list_unmatched_invoices() -> str:
-        """List all invoice documents that have not yet been matched to a transaction."""
-        remaining = [
-            {
-                "invoice_id": i.invoice_id,
-                "filename": i.filename,
-                "invoice_number": i.invoice_number,
-                "vendor": i.vendor,
-                "invoice_date": str(i.invoice_date) if i.invoice_date else None,
-                "total_amount": i.total_amount,
-            }
-            for i in invoices
-            if i.invoice_id not in matched_inv_ids
-        ]
-        return json.dumps(remaining)
-
-    @tool
-    def find_candidate_matches(transaction_id: str) -> str:
-        """Find 1-to-1 and 1-to-many candidate invoice matches for a given transaction_id."""
-        if transaction_id not in txn_by_id:
-            return json.dumps({"error": f"Unknown transaction_id: {transaction_id}"})
-        available = [i for i in invoices if i.invoice_id not in matched_inv_ids]
-        cands = generate_candidates_for_transaction(
-            txn_by_id[transaction_id],
-            available,
-            amount_tolerance=amount_tolerance,
-            date_window_days=date_window_days,
-            max_group_size=max_group_size,
-        )
-        return json.dumps([c.model_dump() for c in cands])
-
-    @tool
-    def record_match(
-        transaction_id: str,
-        invoice_ids: list[str],
-        confidence: str,
-        rationale: str,
-    ) -> str:
-        """Record a verified match between a bank transaction and one or more invoice IDs."""
-        return _record_match_internal(transaction_id, invoice_ids, confidence, rationale)
-
-    tools = [
-        list_unmatched_transactions,
-        list_unmatched_invoices,
-        find_candidate_matches,
-        record_match,
-    ]
-    tool_map = {t.name: t for t in tools}
-
-    if llm is not None and transactions and invoices:
-        system_prompt = (
-            "You are a meticulous financial reconciliation agent. Your job is to match bank statement "
-            "transactions to PDF invoice documents.\n"
-            "Rules:\n"
-            "1. Inspect unmatched transactions and invoices using your tools.\n"
-            "2. Use find_candidate_matches(transaction_id) to find 1-to-1 or 1-to-many matches.\n"
-            "3. Only call record_match when amounts align within tolerance and vendor/reference/date "
-            "evidence supports the match. Never force a match when evidence is weak.\n"
-            "4. When you have finished evaluating all transactions, respond with a concise summary."
-        )
-        user_prompt = (
-            f"There are {len(transactions)} bank transactions and {len(invoices)} invoice documents. "
-            "Please reconcile them using the provided tools."
-        )
-
-        try:
-            llm_with_tools = llm.bind_tools(tools)
-            messages: list[SystemMessage | HumanMessage | AIMessage | ToolMessage] = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_prompt),
-            ]
-            max_steps = max(10, len(transactions) * 3 + 4)
-            for _ in range(max_steps):
-                ai_msg = llm_with_tools.invoke(messages)
-                messages.append(ai_msg)
-                tool_calls = getattr(ai_msg, "tool_calls", None) or []
-                if not tool_calls:
-                    break
-                for tc in tool_calls:
-                    name = tc["name"]
-                    args = tc.get("args", {})
-                    if name in tool_map:
-                        result = tool_map[name].invoke(args)
-                    else:
-                        result = f"Unknown tool: {name}"
-                    if verbose:
-                        report_warnings.append(f"[agent] {name}({args}) -> {str(result)[:160]}")
-                    messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
-        except Exception as exc:
-            report_warnings.append(f"Tool-calling agent loop fell back to structured adjudication ({exc}).")
-
-    # Structured-adjudication fallback for any remaining unmatched transactions with strong candidates
-    remaining_txns = [t for t in transactions if t.transaction_id not in matched_txn_ids]
-    if remaining_txns and invoices:
+    # Single-shot LLM adjudication over precomputed candidate matches
+    if transactions and invoices:
         candidate_bundle: list[dict[str, object]] = []
-        for txn in remaining_txns:
-            available = [i for i in invoices if i.invoice_id not in matched_inv_ids]
+        for txn in transactions:
             cands = generate_candidates_for_transaction(
                 txn,
-                available,
+                invoices,
                 amount_tolerance=amount_tolerance,
                 date_window_days=date_window_days,
                 max_group_size=max_group_size,
@@ -348,7 +235,28 @@ def reconcile(
                             "amount": txn.amount,
                             "reference": txn.reference,
                         },
-                        "candidates": [c.model_dump() for c in cands[:3]],
+                        "candidates": [
+                            {
+                                **c.model_dump(),
+                                "invoices": [
+                                    {
+                                        "invoice_id": iid,
+                                        "filename": inv_by_id[iid].filename,
+                                        "invoice_number": inv_by_id[iid].invoice_number,
+                                        "vendor": inv_by_id[iid].vendor,
+                                        "invoice_date": (
+                                            str(inv_by_id[iid].invoice_date)
+                                            if inv_by_id[iid].invoice_date
+                                            else None
+                                        ),
+                                        "total_amount": inv_by_id[iid].total_amount,
+                                    }
+                                    for iid in c.invoice_ids
+                                    if iid in inv_by_id
+                                ],
+                            }
+                            for c in cands[:3]
+                        ],
                     }
                 )
 
@@ -358,25 +266,27 @@ def reconcile(
                     llm,
                     _MatchDecisionList,
                     (
-                        "Review each transaction and its candidate invoice matches. Return only confirmed "
-                        "matches where amount and vendor/reference/date match well. Do not reuse an invoice_id."
+                        "You are a meticulous financial reconciliation assistant. Review each bank "
+                        "transaction and its candidate invoice matches (1-to-1 or 1-to-many). Return "
+                        "only confirmed matches where amounts align within tolerance and "
+                        "vendor/reference/date evidence supports the match. Never reuse an invoice_id "
+                        "across transactions and never force weak matches."
                     ),
                     json.dumps(candidate_bundle),
                 )
                 for item in decisions.decisions:
-                    if item.transaction_id not in matched_txn_ids and all(
-                        iid in inv_by_id and iid not in matched_inv_ids for iid in item.invoice_ids
-                    ):
-                        _record_match_internal(
-                            item.transaction_id,
-                            item.invoice_ids,
-                            item.confidence,
-                            item.rationale,
-                        )
-            except Exception:
-                pass
+                    result = _record_match_internal(
+                        item.transaction_id,
+                        item.invoice_ids,
+                        item.confidence,
+                        item.rationale,
+                    )
+                    if verbose:
+                        report_warnings.append(f"[llm] {result}")
+            except Exception as exc:
+                report_warnings.append(f"LLM reconciliation fell back to deterministic scorer ({exc}).")
 
-        # Deterministic high-confidence fallback if LLM is None or didn't match exact clear pairs
+        # Deterministic high-confidence fallback if LLM is None or failed
         for txn in [t for t in transactions if t.transaction_id not in matched_txn_ids]:
             available = [i for i in invoices if i.invoice_id not in matched_inv_ids]
             cands = generate_candidates_for_transaction(

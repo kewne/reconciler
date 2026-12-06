@@ -229,37 +229,19 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
     cands_txn2 = generate_candidates_for_transaction(txns[1], invoices)
     assert any(c.match_type == "one_to_many" and set(c.invoice_ids) == {"INV-002", "INV-003"} for c in cands_txn2)
 
-    # Exercise agent tool-calling loop with FakeToolCallingLLM
+    # Exercise single-shot LLM adjudication with FakeToolCallingLLM
     fake_agent_llm = FakeToolCallingLLM(
         responses=[
             AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "record_match",
-                        "args": {
-                            "transaction_id": "TXN-001",
-                            "invoice_ids": ["INV-001"],
-                            "confidence": "high",
-                            "rationale": "Exact amount and invoice number INV-1001 match.",
-                        },
-                        "id": "call_1",
-                        "type": "tool_call",
-                    },
-                    {
-                        "name": "record_match",
-                        "args": {
-                            "transaction_id": "TXN-002",
-                            "invoice_ids": ["INV-002", "INV-003"],
-                            "confidence": "high",
-                            "rationale": "Beta Supplies invoices B-101 ($400) + B-102 ($300) sum to $700.",
-                        },
-                        "id": "call_2",
-                        "type": "tool_call",
-                    },
-                ],
+                content=(
+                    '{"decisions": ['
+                    '{"transaction_id": "TXN-001", "invoice_ids": ["INV-001"], "confidence": "high", '
+                    '"rationale": "Exact amount and invoice number INV-1001 match."}, '
+                    '{"transaction_id": "TXN-002", "invoice_ids": ["INV-002", "INV-003"], "confidence": "high", '
+                    '"rationale": "Beta Supplies invoices B-101 ($400) + B-102 ($300) sum to $700."}'
+                    "]}"
+                )
             ),
-            AIMessage(content="Finished reconciling all transactions."),
         ]
     )
 
@@ -272,6 +254,7 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
         llm=fake_agent_llm,
     )
 
+    assert fake_agent_llm._idx == 1
     assert len(report.matches) == 2
     assert report.matches[0].match_type == "one_to_one"
     assert report.matches[1].match_type == "one_to_many"
@@ -465,6 +448,74 @@ def test_extract_invoice_table_handles_missing_fields() -> None:
     assert format_invoice_description(inv) == "empty.pdf"
     table = build_invoice_table(inv)
     assert [col.header for col in table.columns] == ["Description", "Amount", "Date"]
+
+
+def test_create_ollama_llm_disables_reasoning_and_bounds_context() -> None:
+    from reconciler.llm import create_ollama_llm
+
+    llm = create_ollama_llm(model="bonsai-2", base_url="http://localhost:11434")
+    assert llm.reasoning is False
+    assert llm.num_ctx == 4096
+
+
+def test_invoke_structured_recovers_from_raw_without_second_call() -> None:
+    from pydantic import BaseModel
+
+    from reconciler.llm import invoke_structured
+
+    class SampleSchema(BaseModel):
+        value: int
+
+    class RawFallbackLLM(BaseChatModel):
+        structured_calls: int = 0
+        raw_calls: int = 0
+
+        @property
+        def _llm_type(self) -> str:
+            return "raw-fallback"
+
+        def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
+            parent = self
+
+            class _Runner:
+                def invoke(self, messages: Any) -> dict[str, Any]:
+                    parent.structured_calls += 1
+                    return {
+                        "raw": AIMessage(content='Here is the JSON:\n```json\n{"value": 42}\n```'),
+                        "parsed": None,
+                        "parsing_error": ValueError("strict parse failed"),
+                    }
+
+            return _Runner()
+
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.raw_calls += 1
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content='{"value": 0}'))])
+
+    llm = RawFallbackLLM()
+    result = invoke_structured(llm, SampleSchema, "sys", "user")
+    assert result.value == 42
+    assert llm.structured_calls == 1
+    assert llm.raw_calls == 0
+
+
+def test_prepare_invoice_text_preserves_head_and_tail() -> None:
+    from reconciler.pdf_extractor import _prepare_invoice_text
+
+    middle = "\n".join(f"Line item {i}   description    10.00" for i in range(200))
+    long_text = f"ACME CORP\nInvoice #123\n\n\n{middle}\n\nTotal Due: 1,999.00 EUR"
+    compacted = _prepare_invoice_text(long_text, max_chars=500)
+
+    assert len(compacted) <= 500
+    assert "ACME CORP" in compacted
+    assert "Total Due: 1,999.00 EUR" in compacted
+    assert "\n...\n" in compacted
 
 
 
