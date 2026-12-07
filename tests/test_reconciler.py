@@ -160,7 +160,7 @@ def test_extract_invoices_text_and_scanned_fallback(tmp_path: Path) -> None:
     assert by_name["scanned_2002.pdf"].total_amount == 300.0
 
 
-def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
+def test_reconcile_one_to_one_and_unmatched() -> None:
     txns = [
         BankTransaction(
             transaction_id="TXN-001",
@@ -172,14 +172,6 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
         ),
         BankTransaction(
             transaction_id="TXN-002",
-            transaction_date=date(2026, 1, 12),
-            description="Payment Beta Supplies",
-            amount=700.00,
-            raw_amount=-700.00,
-            direction="debit",
-        ),
-        BankTransaction(
-            transaction_id="TXN-003",
             transaction_date=date(2026, 1, 20),
             description="Unrecognized Coffee Shop",
             amount=18.50,
@@ -199,24 +191,6 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
         ),
         InvoiceDocument(
             invoice_id="INV-002",
-            filename="beta_a.pdf",
-            file_path="/tmp/beta_a.pdf",
-            invoice_number="B-101",
-            vendor="Beta Supplies",
-            invoice_date=date(2026, 1, 6),
-            total_amount=400.00,
-        ),
-        InvoiceDocument(
-            invoice_id="INV-003",
-            filename="beta_b.pdf",
-            file_path="/tmp/beta_b.pdf",
-            invoice_number="B-102",
-            vendor="Beta Supplies",
-            invoice_date=date(2026, 1, 7),
-            total_amount=300.00,
-        ),
-        InvoiceDocument(
-            invoice_id="INV-004",
             filename="orphan_delta.pdf",
             file_path="/tmp/orphan_delta.pdf",
             invoice_number="D-999",
@@ -226,9 +200,8 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
         ),
     ]
 
-    # Verify candidate generation finds the 1-to-many combination for TXN-002
-    cands_txn2 = generate_candidates_for_transaction(txns[1], invoices)
-    assert any(c.match_type == "one_to_many" and set(c.invoice_ids) == {"INV-002", "INV-003"} for c in cands_txn2)
+    cands_txn1 = generate_candidates_for_transaction(txns[0], invoices)
+    assert any(c.match_type == "one_to_one" and c.invoice_id == "INV-001" for c in cands_txn1)
 
     # Exercise single-shot LLM adjudication with FakeToolCallingLLM
     fake_agent_llm = FakeToolCallingLLM(
@@ -236,10 +209,8 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
             AIMessage(
                 content=(
                     '{"decisions": ['
-                    '{"transaction_id": "TXN-001", "invoice_ids": ["INV-001"], "confidence": "high", '
-                    '"rationale": "Exact amount and invoice number INV-1001 match."}, '
-                    '{"transaction_id": "TXN-002", "invoice_ids": ["INV-002", "INV-003"], "confidence": "high", '
-                    '"rationale": "Beta Supplies invoices B-101 ($400) + B-102 ($300) sum to $700."}'
+                    '{"transaction_id": "TXN-001", "invoice_id": "INV-001", "confidence": "high", '
+                    '"rationale": "Exact amount and invoice number INV-1001 match."}'
                     "]}"
                 )
             ),
@@ -256,15 +227,13 @@ def test_reconcile_one_to_one_one_to_many_and_unmatched() -> None:
     )
 
     assert fake_agent_llm._idx == 1
-    assert len(report.matches) == 2
+    assert len(report.matches) == 1
     assert report.matches[0].match_type == "one_to_one"
-    assert report.matches[1].match_type == "one_to_many"
-    assert [t.transaction_id for t in report.unmatched_transactions] == ["TXN-003"]
-    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-004"]
+    assert [t.transaction_id for t in report.unmatched_transactions] == ["TXN-002"]
+    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-002"]
 
     md = render_markdown_report(report)
     assert "acme_1001.pdf" in md
-    assert "beta_a.pdf, beta_b.pdf" in md
     assert "Unrecognized Coffee Shop" in md
     assert "orphan_delta.pdf" in md
 
@@ -806,7 +775,7 @@ def test_cross_currency_matching_with_exchange_rate() -> None:
 
     cands = generate_candidates_for_transaction(github_txn, [github_inv])
     assert len(cands) == 1
-    assert cands[0].invoice_ids == ["INV-003"]
+    assert cands[0].invoice_id == "INV-003"
     assert cands[0].total_invoice_amount == 16.78
     assert cands[0].amount_diff == 0.0
     assert "0.883158" in cands[0].reason or "0.8831578" in cands[0].reason
@@ -817,28 +786,6 @@ def test_cross_currency_matching_with_exchange_rate() -> None:
     assert len(inv_cands) == 1
     assert inv_cands[0].total_invoice_amount == 16.78
     assert inv_cands[0].amount_diff == 0.0
-
-    # 1-to-many foreign currency invoices summing to 19.00 USD -> 16.78 EUR
-    split_invs = [
-        InvoiceDocument(
-            invoice_id="INV-A",
-            filename="github_a.pdf",
-            file_path="/tmp/github_a.pdf",
-            vendor="GitHub, Inc.",
-            total_amount=10.00,
-            currency="USD",
-        ),
-        InvoiceDocument(
-            invoice_id="INV-B",
-            filename="github_b.pdf",
-            file_path="/tmp/github_b.pdf",
-            vendor="GitHub, Inc.",
-            total_amount=9.00,
-            currency="USD",
-        ),
-    ]
-    many_cands = generate_candidates_for_transaction(github_txn, split_invs)
-    assert any(c.match_type == "one_to_many" and set(c.invoice_ids) == {"INV-A", "INV-B"} for c in many_cands)
 
     # Without an exchange rate, mismatched known currencies must not match raw amounts
     no_fx_txn = BankTransaction(

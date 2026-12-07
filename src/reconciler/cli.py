@@ -88,7 +88,6 @@ def run_reconciliation(
     output: Path = Path("reconciliation_report.md"),
     amount_tolerance: float = 0.01,
     date_window_days: int = 14,
-    max_group_size: int = 5,
     default_currency: str | None = None,
     auto_start_ollama: bool = True,
     verbose: bool = False,
@@ -126,7 +125,6 @@ def run_reconciliation(
             llm=llm,
             amount_tolerance=amount_tolerance,
             date_window_days=date_window_days,
-            max_group_size=max_group_size,
             warnings=startup_warnings + txn_warnings + inv_warnings,
             verbose=verbose,
         )
@@ -213,10 +211,6 @@ def main(
         int,
         typer.Option("--date-window-days", help="Preferred days between invoice date and bank posting date"),
     ] = 14,
-    max_group_size: Annotated[
-        int,
-        typer.Option("--max-group-size", help="Maximum number of invoices in a 1-to-many match"),
-    ] = 5,
     default_currency: Annotated[
         str | None,
         typer.Option(
@@ -242,7 +236,6 @@ def main(
         output=output,
         amount_tolerance=amount_tolerance,
         date_window_days=date_window_days,
-        max_group_size=max_group_size,
         default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,
         verbose=verbose,

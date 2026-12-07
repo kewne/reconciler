@@ -57,11 +57,11 @@ class InvoiceDocument(BaseModel):
 
 
 class MatchCandidate(BaseModel):
-    """A deterministic candidate pairing between a transaction and one or more invoices."""
+    """A deterministic candidate pairing between a transaction and an invoice."""
 
     transaction_id: str
-    invoice_ids: list[str]
-    match_type: Literal["one_to_one", "one_to_many"]
+    invoice_id: str
+    match_type: Literal["one_to_one"] = "one_to_one"
     total_invoice_amount: float
     amount_diff: float
     score: float = Field(description="Heuristic similarity score from 0.0 to 1.0")
@@ -69,11 +69,11 @@ class MatchCandidate(BaseModel):
 
 
 class TransactionMatch(BaseModel):
-    """A confirmed match between a bank transaction and one or more invoice documents."""
+    """A confirmed match between a bank transaction and an invoice document."""
 
     transaction: BankTransaction
-    invoices: list[InvoiceDocument]
-    match_type: Literal["one_to_one", "one_to_many"]
+    invoice: InvoiceDocument
+    match_type: Literal["one_to_one"] = "one_to_one"
     confidence: Literal["high", "medium", "low"] = "medium"
     rationale: str = ""
 

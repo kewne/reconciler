@@ -5,7 +5,7 @@ A Python CLI agent built with **LangChain** and **Ollama** (default model: `bons
 ## Features
 - **Excel Bank Statement Extraction**: Reads `.xlsx` / `.xls` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
 - **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`fitz`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
-- **1-to-1 and 1-to-Many Reconciliation Agent**: Generates exact, near-amount, and subset-sum candidate matches, then uses a LangChain `ChatOllama` tool-calling agent (with structured JSON fallback) to adjudicate matches and handle vendor/date variations.
+- **1-to-1 Reconciliation Agent**: Generates exact and near-amount candidate matches, then uses a LangChain `ChatOllama` model (with structured JSON fallback) to adjudicate matches and handle vendor/date variations.
 - **Console & Markdown Reporting**: Prints a rich summary table to the terminal and writes a detailed Markdown report (`reconciliation_report.md`) covering:
   1. Matched bank transactions and their corresponding invoice document(s)
   2. Unmatched bank transactions
@@ -68,7 +68,6 @@ Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`,
 - `--output PATH`: Output Markdown report path (default: `reconciliation_report.md`)
 - `--amount-tolerance FLOAT`: Allowed amount difference for matching (default: `0.01`)
 - `--date-window-days INT`: Preferred date window in days between invoice and bank transaction (default: `14`)
-- `--max-group-size INT`: Maximum number of invoices combined in a 1-to-many match (default: `5`)
 - `--default-currency TEXT`: Fallback 3-letter currency code (e.g. `EUR`, `USD`) when the bank statement has no currency
 - `--verbose`: Show detailed extraction and agent reasoning logs
 

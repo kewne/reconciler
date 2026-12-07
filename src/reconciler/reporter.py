@@ -128,7 +128,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
     match_by_txn_id: dict[str, TransactionMatch] = {
         m.transaction.transaction_id: m for m in report.matches
     }
-    matched_invoice_count = sum(len(m.invoices) for m in report.matches)
+    matched_invoice_count = len(report.matches)
 
     lines: list[str] = [
         "# Bank Statement & Invoice Reconciliation Report",
@@ -153,8 +153,8 @@ def render_markdown_report(report: ReconciliationReport) -> str:
     for txn in report.transactions:
         match = match_by_txn_id.get(txn.transaction_id)
         if match:
-            doc_names = ", ".join(inv.filename for inv in match.invoices)
-            inv_nums = ", ".join(inv.invoice_number or "—" for inv in match.invoices)
+            doc_names = match.invoice.filename
+            inv_nums = match.invoice.invoice_number or "—"
             status = f"Matched ({match.match_type})"
             conf = match.confidence
             rationale = match.rationale
@@ -243,7 +243,7 @@ def print_console_report(
 ) -> None:
     """Display a rich summary of the reconciliation results in the terminal."""
     out = console or Console()
-    matched_invoice_count = sum(len(m.invoices) for m in report.matches)
+    matched_invoice_count = len(report.matches)
 
     out.print(
         Panel.fit(
@@ -269,7 +269,7 @@ def print_console_report(
     for txn in report.transactions:
         match = match_by_txn_id.get(txn.transaction_id)
         if match:
-            docs = ", ".join(f"{inv.filename} ({inv.invoice_number or inv.invoice_id})" for inv in match.invoices)
+            docs = f"{match.invoice.filename} ({match.invoice.invoice_number or match.invoice.invoice_id})"
         else:
             docs = "[yellow]UNMATCHED[/yellow]"
         txn_table.add_row(
