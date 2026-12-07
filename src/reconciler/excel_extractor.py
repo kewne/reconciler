@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,88 @@ class StatementColumnMapping(BaseModel):
         default=None,
         description="Default 3-letter currency code for the statement, if identifiable",
     )
+
+
+_COMMON_CURRENCIES = (
+    "USD|EUR|GBP|CHF|CAD|AUD|JPY|SEK|NOK|DKK|PLN|BRL|MXN|CNY|HKD|SGD|NZD|"
+    "INR|ZAR|TRY|CZK|HUF|RON|ILS|AED|SAR|KRW|TWD|THB|MYR|IDR|PHP|COP|CLP|ARS|PEN|ISK|BGN"
+)
+
+_EXCHANGE_RATE_RE = re.compile(
+    r"\b(?:(?:tx\.?\s*|taxa\s*(?:de\s*)?)?c[aâ]mbio|"
+    r"(?:exchange|exch\.?|fx|conversion)\s*rate|"
+    r"fx|rate)\s*[:=@]?\s*(\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+
+_AMOUNT_BEFORE_CCY_RE = re.compile(
+    rf"(?<!\d)(\d{{1,3}}(?:[.,]\d{{3}})*[.,]\d{{2}}|\d+(?:[.,]\d{{1,2}})?)\s*({_COMMON_CURRENCIES})\b",
+    re.IGNORECASE,
+)
+
+_CCY_BEFORE_AMOUNT_RE = re.compile(
+    rf"\b({_COMMON_CURRENCIES})\s*(\d{{1,3}}(?:[.,]\d{{3}})*[.,]\d{{2}}|\d+(?:[.,]\d{{1,2}})?)(?!\d)",
+    re.IGNORECASE,
+)
+
+
+def _parse_exchange_rate_value(raw: str) -> float | None:
+    """Parse a positive exchange rate string, treating European decimal commas properly."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        if cleaned.count(",") > 1:
+            return None
+        cleaned = cleaned.replace(",", ".")
+    try:
+        rate = float(cleaned)
+    except ValueError:
+        return None
+    return rate if rate > 0 else None
+
+
+def extract_fx_from_description(
+    description: str,
+    statement_currency: str | None = None,
+) -> tuple[float | None, float | None, str | None]:
+    """Extract (exchange_rate, original_amount, original_currency) from a transaction description."""
+    if not description:
+        return None, None, None
+
+    exchange_rate: float | None = None
+    rate_match = _EXCHANGE_RATE_RE.search(description)
+    if rate_match:
+        exchange_rate = _parse_exchange_rate_value(rate_match.group(1))
+
+    original_amount: float | None = None
+    original_currency: str | None = None
+    stmt_ccy = statement_currency.strip().upper() if statement_currency and statement_currency.strip() else None
+
+    for pattern, amt_group, ccy_group in (
+        (_AMOUNT_BEFORE_CCY_RE, 1, 2),
+        (_CCY_BEFORE_AMOUNT_RE, 2, 1),
+    ):
+        for match in pattern.finditer(description):
+            ccy = match.group(ccy_group).upper()
+            if stmt_ccy is not None and ccy == stmt_ccy:
+                continue
+            if stmt_ccy is None and exchange_rate is None:
+                continue
+            parsed_amt = parse_flexible_amount(match.group(amt_group))
+            if parsed_amt is not None and parsed_amt > 0:
+                original_amount = round(abs(parsed_amt), 2)
+                original_currency = ccy
+                break
+        if original_currency is not None:
+            break
+
+    return exchange_rate, original_amount, original_currency
 
 
 def _find_header_row(df_raw: pd.DataFrame) -> int:
@@ -299,6 +382,10 @@ def extract_bank_transactions(
             ccy_val = raw_dict.get(mapping.currency_col) if mapping.currency_col else None
             row_currency = str(ccy_val).strip().upper() if ccy_val is not None and str(ccy_val).strip() else None
             currency = row_currency or mapping.default_currency or fallback_currency
+            exchange_rate, original_amount, original_currency = extract_fx_from_description(
+                description,
+                statement_currency=currency,
+            )
 
             all_transactions.append(
                 BankTransaction(
@@ -309,6 +396,9 @@ def extract_bank_transactions(
                     raw_amount=round(raw_amount, 2),
                     direction=direction,  # type: ignore[arg-type]
                     currency=currency,
+                    exchange_rate=exchange_rate,
+                    original_amount=original_amount,
+                    original_currency=original_currency,
                     reference=str(ref_val).strip() if ref_val is not None else None,
                     raw_row=raw_dict,
                 )

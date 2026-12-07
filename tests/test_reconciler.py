@@ -9,6 +9,7 @@ from typing import Any
 
 import fitz  # PyMuPDF
 import pandas as pd
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -20,7 +21,7 @@ from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.matcher import generate_candidates_for_transaction, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
 from reconciler.pdf_extractor import extract_invoices_from_directory
-from reconciler.reporter import render_markdown_report, write_markdown_report
+from reconciler.reporter import build_transactions_table, render_markdown_report, write_markdown_report
 
 
 class FakeToolCallingLLM(BaseChatModel):
@@ -747,6 +748,133 @@ def test_cli_logs_each_extracted_pdf_file(tmp_path: Path, monkeypatch: Any) -> N
     single_result = runner.invoke(extract_invoice_app, [str(pdf_a)])
     assert single_result.exit_code == 0, single_result.output
     assert "Extracting PDF invoice first_invoice.pdf..." in single_result.output
+
+
+def test_extract_fx_from_description_pt_and_en() -> None:
+    from reconciler.excel_extractor import extract_fx_from_description
+
+    rate, orig_amt, orig_ccy = extract_fx_from_description(
+        "GITHUB, INC 19,00 USD CARTAO ****298* CAMBIO  0,8831578",
+        statement_currency="EUR",
+    )
+    assert rate == pytest.approx(0.8831578)
+    assert orig_amt == 19.00
+    assert orig_ccy == "USD"
+
+    rate_en, orig_amt_en, orig_ccy_en = extract_fx_from_description(
+        "ACME CLOUD USD 100.00 FX RATE: 0.9250",
+        statement_currency="EUR",
+    )
+    assert rate_en == pytest.approx(0.925)
+    assert orig_amt_en == 100.00
+    assert orig_ccy_en == "USD"
+
+    assert extract_fx_from_description(
+        "GOOGLE CLOUD Z2LDJ3   1,42 EUR CARTAO ****298*",
+        statement_currency="EUR",
+    ) == (None, None, None)
+
+    assert extract_fx_from_description(
+        "WIRE TRANSFER EXCHANGE RATE 1.1323",
+        statement_currency="EUR",
+    ) == (pytest.approx(1.1323), None, None)
+
+
+def test_cross_currency_matching_with_exchange_rate() -> None:
+    github_txn = BankTransaction(
+        transaction_id="TXN-019",
+        transaction_date=date(2026, 10, 3),
+        description="GITHUB, INC 19,00 USD CARTAO ****298* CAMBIO  0,8831578",
+        amount=16.78,
+        raw_amount=-16.78,
+        direction="debit",
+        currency="EUR",
+        exchange_rate=0.8831578,
+        original_amount=19.00,
+        original_currency="USD",
+    )
+    github_inv = InvoiceDocument(
+        invoice_id="INV-003",
+        filename="fatura_github_2026-10.pdf",
+        file_path="/tmp/fatura_github_2026-10.pdf",
+        invoice_number="INV164122025",
+        vendor="GitHub, Inc.",
+        invoice_date=date(2026, 10, 31),
+        total_amount=19.00,
+        currency="USD",
+    )
+
+    cands = generate_candidates_for_transaction(github_txn, [github_inv])
+    assert len(cands) == 1
+    assert cands[0].invoice_ids == ["INV-003"]
+    assert cands[0].total_invoice_amount == 16.78
+    assert cands[0].amount_diff == 0.0
+    assert "0.883158" in cands[0].reason or "0.8831578" in cands[0].reason
+
+    # Inverse rate convention (USD per EUR: 19.00 / 1.1323 = 16.78 EUR)
+    inverse_txn = github_txn.model_copy(update={"exchange_rate": 1.1323})
+    inv_cands = generate_candidates_for_transaction(inverse_txn, [github_inv])
+    assert len(inv_cands) == 1
+    assert inv_cands[0].total_invoice_amount == 16.78
+    assert inv_cands[0].amount_diff == 0.0
+
+    # 1-to-many foreign currency invoices summing to 19.00 USD -> 16.78 EUR
+    split_invs = [
+        InvoiceDocument(
+            invoice_id="INV-A",
+            filename="github_a.pdf",
+            file_path="/tmp/github_a.pdf",
+            vendor="GitHub, Inc.",
+            total_amount=10.00,
+            currency="USD",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-B",
+            filename="github_b.pdf",
+            file_path="/tmp/github_b.pdf",
+            vendor="GitHub, Inc.",
+            total_amount=9.00,
+            currency="USD",
+        ),
+    ]
+    many_cands = generate_candidates_for_transaction(github_txn, split_invs)
+    assert any(c.match_type == "one_to_many" and set(c.invoice_ids) == {"INV-A", "INV-B"} for c in many_cands)
+
+    # Without an exchange rate, mismatched known currencies must not match raw amounts
+    no_fx_txn = BankTransaction(
+        transaction_id="TXN-020",
+        transaction_date=date(2026, 10, 3),
+        description="GITHUB, INC",
+        amount=19.00,
+        raw_amount=-19.00,
+        direction="debit",
+        currency="EUR",
+    )
+    assert generate_candidates_for_transaction(no_fx_txn, [github_inv]) == []
+
+
+def test_extract_statement_populates_fx_and_renders_fx_column(tmp_path: Path) -> None:
+    excel_path = tmp_path / "fx_statement.xlsx"
+    pd.DataFrame(
+        [
+            {
+                "Data": "2026-10-03",
+                "Descrição": "GITHUB, INC 19,00 USD CARTAO ****298* CAMBIO  0,8831578",
+                "Montante": -16.78,
+            }
+        ]
+    ).to_excel(excel_path, index=False)
+
+    txns, warnings = extract_bank_transactions(excel_path, llm=None, default_currency="EUR")
+    assert warnings == []
+    assert len(txns) == 1
+    assert txns[0].exchange_rate == pytest.approx(0.8831578)
+    assert txns[0].original_amount == 19.00
+    assert txns[0].original_currency == "USD"
+
+    table = build_transactions_table(txns, source_name="fx_statement.xlsx")
+    assert any(col.header == "FX Rate" for col in table.columns)
+
 
 
 

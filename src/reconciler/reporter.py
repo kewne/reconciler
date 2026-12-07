@@ -74,23 +74,28 @@ def build_transactions_table(
         if source_name
         else "Extracted Bank Transactions"
     )
+    has_fx = any(txn.exchange_rate is not None for txn in transactions)
     table = Table(title=title)
     table.add_column("Txn ID", style="cyan", no_wrap=True)
     table.add_column("Date", no_wrap=True)
     table.add_column("Description")
     table.add_column("Amount", justify="right", no_wrap=True)
+    if has_fx:
+        table.add_column("FX Rate", justify="right", no_wrap=True)
     table.add_column("Direction", no_wrap=True)
     table.add_column("Reference", no_wrap=True)
 
     for txn in transactions:
-        table.add_row(
+        row = [
             txn.transaction_id,
             str(txn.transaction_date or "—"),
             txn.description,
             _format_amount(txn.amount, txn.currency),
-            txn.direction,
-            txn.reference or "—",
-        )
+        ]
+        if has_fx:
+            row.append(f"{txn.exchange_rate:g}" if txn.exchange_rate is not None else "—")
+        row.extend([txn.direction, txn.reference or "—"])
+        table.add_row(*row)
     return table
 
 

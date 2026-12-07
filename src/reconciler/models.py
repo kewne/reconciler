@@ -21,6 +21,18 @@ class BankTransaction(BaseModel):
         description="Whether this row is an outgoing payment (debit) or incoming receipt (credit)",
     )
     currency: str | None = Field(default=None, description="3-letter currency code if known")
+    exchange_rate: float | None = Field(
+        default=None,
+        description="Exchange rate parsed from the transaction description, if present",
+    )
+    original_amount: float | None = Field(
+        default=None,
+        description="Original foreign-currency amount parsed from the description, if present",
+    )
+    original_currency: str | None = Field(
+        default=None,
+        description="Original 3-letter foreign currency code parsed from the description, if present",
+    )
     reference: str | None = Field(default=None, description="Reference or check number if present")
     raw_row: dict[str, Any] = Field(default_factory=dict, description="Original Excel row values")
 

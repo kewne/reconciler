@@ -66,6 +66,69 @@ def _date_score(txn: BankTransaction, invoices: list[InvoiceDocument], date_wind
     return sum(scores) / len(scores) if scores else 0.5
 
 
+def _apply_exchange_rate(
+    inv_amount: float,
+    txn: BankTransaction,
+    inv_ccy: str | None,
+    txn_ccy: str | None,
+) -> tuple[float, str]:
+    """Convert an invoice amount into statement currency using txn.exchange_rate."""
+    assert txn.exchange_rate is not None and txn.exchange_rate > 0
+    rate = txn.exchange_rate
+    mul_val = inv_amount * rate
+    div_val = inv_amount / rate
+
+    if txn.original_amount is not None and txn.original_amount > 0:
+        use_div = abs(txn.original_amount / rate - txn.amount) < abs(txn.original_amount * rate - txn.amount)
+    else:
+        use_div = abs(div_val - txn.amount) < abs(mul_val - txn.amount)
+
+    converted = round(div_val if use_div else mul_val, 2)
+    op = "/" if use_div else "*"
+    src_label = f" {inv_ccy}" if inv_ccy else ""
+    dst_label = f" {txn_ccy}" if txn_ccy else ""
+    fx_note = f"fx {inv_amount:.2f}{src_label} {op} {rate:g} = {converted:.2f}{dst_label}"
+    return converted, fx_note
+
+
+def _convert_invoice_amount_for_txn(
+    txn: BankTransaction,
+    inv: InvoiceDocument,
+) -> tuple[float, str | None] | None:
+    """Return (amount_in_txn_currency, fx_note) or None if currencies are incompatible."""
+    if inv.total_amount is None or inv.total_amount <= 0:
+        return None
+
+    txn_ccy = txn.currency.strip().upper() if txn.currency and txn.currency.strip() else None
+    inv_ccy = inv.currency.strip().upper() if inv.currency and inv.currency.strip() else None
+    orig_ccy = (
+        txn.original_currency.strip().upper()
+        if txn.original_currency and txn.original_currency.strip()
+        else None
+    )
+
+    if txn_ccy is not None and inv_ccy is not None:
+        if txn_ccy == inv_ccy:
+            return round(inv.total_amount, 2), None
+        if orig_ccy is not None and orig_ccy != inv_ccy:
+            return None
+        if txn.exchange_rate is not None and txn.exchange_rate > 0:
+            return _apply_exchange_rate(inv.total_amount, txn, inv_ccy, txn_ccy)
+        return None
+
+    # Statement currency unknown
+    if txn.exchange_rate is not None and txn.exchange_rate > 0:
+        if orig_ccy is not None and inv_ccy is not None:
+            if orig_ccy == inv_ccy:
+                return _apply_exchange_rate(inv.total_amount, txn, inv_ccy, txn_ccy)
+            return round(inv.total_amount, 2), None
+        converted, fx_note = _apply_exchange_rate(inv.total_amount, txn, inv_ccy, txn_ccy)
+        if abs(converted - txn.amount) < abs(inv.total_amount - txn.amount):
+            return converted, fx_note
+
+    return round(inv.total_amount, 2), None
+
+
 def generate_candidates_for_transaction(
     txn: BankTransaction,
     available_invoices: list[InvoiceDocument],
@@ -75,61 +138,71 @@ def generate_candidates_for_transaction(
 ) -> list[MatchCandidate]:
     """Find 1-to-1 and 1-to-many invoice match candidates for a transaction."""
     candidates: list[MatchCandidate] = []
-    priced_invoices = [inv for inv in available_invoices if inv.total_amount is not None and inv.total_amount > 0]
+    priced_invoices: list[tuple[InvoiceDocument, float, str | None]] = []
+    for inv in available_invoices:
+        converted = _convert_invoice_amount_for_txn(txn, inv)
+        if converted is not None:
+            priced_invoices.append((inv, converted[0], converted[1]))
 
     # 1-to-1 candidates
-    for inv in priced_invoices:
-        assert inv.total_amount is not None
-        diff = abs(txn.amount - inv.total_amount)
+    for inv, effective_amount, fx_note in priced_invoices:
+        diff = abs(txn.amount - effective_amount)
         if diff <= max(amount_tolerance, txn.amount * 0.02):
             amt_score = 1.0 if diff <= amount_tolerance else max(0.0, 1.0 - diff / max(txn.amount, 1.0))
             txt_score = _text_similarity(txn, [inv])
             dt_score = _date_score(txn, [inv], date_window_days)
             score = round(0.55 * amt_score + 0.30 * txt_score + 0.15 * dt_score, 3)
+            reason = f"1-to-1 amount diff={diff:.2f}, text_sim={txt_score:.2f}, date_score={dt_score:.2f}"
+            if fx_note:
+                reason = f"{reason} ({fx_note})"
             candidates.append(
                 MatchCandidate(
                     transaction_id=txn.transaction_id,
                     invoice_ids=[inv.invoice_id],
                     match_type="one_to_one",
-                    total_invoice_amount=round(inv.total_amount, 2),
+                    total_invoice_amount=round(effective_amount, 2),
                     amount_diff=round(diff, 2),
                     score=score,
-                    reason=(
-                        f"1-to-1 amount diff=${diff:.2f}, text_sim={txt_score:.2f}, date_score={dt_score:.2f}"
-                    ),
+                    reason=reason,
                 )
             )
 
     # 1-to-many subset-sum candidates
     eligible = [
-        inv for inv in priced_invoices
-        if inv.total_amount is not None and inv.total_amount <= txn.amount + amount_tolerance
+        (inv, effective_amount, fx_note)
+        for inv, effective_amount, fx_note in priced_invoices
+        if effective_amount <= txn.amount + amount_tolerance
     ]
     # Limit pool size to keep combinations bounded
-    eligible.sort(key=lambda i: _text_similarity(txn, [i]), reverse=True)
+    eligible.sort(key=lambda item: _text_similarity(txn, [item[0]]), reverse=True)
     eligible = eligible[:25]
 
     for size in range(2, min(max_group_size, len(eligible)) + 1):
         found_for_size = 0
         for combo in itertools.combinations(eligible, size):
-            total = sum(inv.total_amount or 0.0 for inv in combo)
+            combo_invs = [item[0] for item in combo]
+            total = sum(item[1] for item in combo)
             diff = abs(txn.amount - total)
             if diff <= amount_tolerance:
-                txt_score = _text_similarity(txn, list(combo))
-                dt_score = _date_score(txn, list(combo), date_window_days)
+                txt_score = _text_similarity(txn, combo_invs)
+                dt_score = _date_score(txn, combo_invs, date_window_days)
                 score = round(0.50 + 0.35 * txt_score + 0.15 * dt_score - 0.02 * (size - 2), 3)
+                fx_notes = [item[2] for item in combo if item[2]]
+                reason = (
+                    f"1-to-many ({size} invoices) sum={total:.2f}, diff={diff:.2f}, "
+                    f"text_sim={txt_score:.2f}"
+                )
+                if fx_notes:
+                    reason = f"{reason} ({'; '.join(fx_notes)})"
                 candidates.append(
                     MatchCandidate(
                         transaction_id=txn.transaction_id,
-                        invoice_ids=[inv.invoice_id for inv in combo],
+                        invoice_ids=[inv.invoice_id for inv in combo_invs],
                         match_type="one_to_many",
                         total_invoice_amount=round(total, 2),
                         amount_diff=round(diff, 2),
                         score=max(0.0, score),
-                        reason=(
-                            f"1-to-many ({size} invoices) sum=${total:.2f}, diff=${diff:.2f}, "
-                            f"text_sim={txt_score:.2f}"
-                        ),
+                        reason=reason,
                     )
                 )
                 found_for_size += 1
@@ -233,6 +306,10 @@ def reconcile(
                             "date": str(txn.transaction_date) if txn.transaction_date else None,
                             "description": txn.description,
                             "amount": txn.amount,
+                            "currency": txn.currency,
+                            "exchange_rate": txn.exchange_rate,
+                            "original_amount": txn.original_amount,
+                            "original_currency": txn.original_currency,
                             "reference": txn.reference,
                         },
                         "candidates": [
@@ -250,6 +327,7 @@ def reconcile(
                                             else None
                                         ),
                                         "total_amount": inv_by_id[iid].total_amount,
+                                        "currency": inv_by_id[iid].currency,
                                     }
                                     for iid in c.invoice_ids
                                     if iid in inv_by_id
@@ -267,10 +345,12 @@ def reconcile(
                     _MatchDecisionList,
                     (
                         "You are a meticulous financial reconciliation assistant. Review each bank "
-                        "transaction and its candidate invoice matches (1-to-1 or 1-to-many). Return "
-                        "only confirmed matches where amounts align within tolerance and "
-                        "vendor/reference/date evidence supports the match. Never reuse an invoice_id "
-                        "across transactions and never force weak matches."
+                        "transaction and its candidate invoice matches (1-to-1 or 1-to-many). Candidate "
+                        "totals are already converted into the statement currency when an exchange_rate "
+                        "was parsed from the transaction description. Return only confirmed matches "
+                        "where amounts align within tolerance and vendor/reference/date evidence "
+                        "supports the match. Never reuse an invoice_id across transactions and never "
+                        "force weak matches."
                     ),
                     json.dumps(candidate_bundle),
                 )
