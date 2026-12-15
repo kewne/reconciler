@@ -91,7 +91,6 @@ def run_reconciliation(
     max_group_size: int = 5,
     default_currency: str | None = None,
     auto_start_ollama: bool = True,
-    verbose: bool = False,
     console: Console | None = None,
 ) -> Path:
     """Execute the full reconciliation pipeline and write the Markdown report."""
@@ -128,7 +127,6 @@ def run_reconciliation(
             date_window_days=date_window_days,
             max_group_size=max_group_size,
             warnings=startup_warnings + txn_warnings + inv_warnings,
-            verbose=verbose,
         )
 
         written_path = write_markdown_report(report, output)
@@ -187,16 +185,12 @@ def run_extract_statement(
 def main(
     bank_statement: Annotated[
         Path,
-        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx/.xls)"),
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx)"),
     ],
     invoices_dir: Annotated[
         Path,
         typer.Argument(exists=True, file_okay=False, dir_okay=True, readable=True, help="Directory containing PDF invoice documents"),
     ],
-    model: Annotated[
-        str,
-        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
-    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
     base_url: Annotated[
         str,
         typer.Option("--base-url", help="Ollama server base URL"),
@@ -228,16 +222,11 @@ def main(
         bool,
         typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
     ] = True,
-    verbose: Annotated[
-        bool,
-        typer.Option("--verbose", "-v", help="Include agent tool-call trace in report warnings"),
-    ] = False,
 ) -> None:
     """Reconcile a bank statement Excel file with PDF invoice documents."""
     run_reconciliation(
         bank_statement=bank_statement,
         invoices_dir=invoices_dir,
-        model=model,
         base_url=base_url,
         output=output,
         amount_tolerance=amount_tolerance,
@@ -245,7 +234,6 @@ def main(
         max_group_size=max_group_size,
         default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,
-        verbose=verbose,
     )
 
 
@@ -255,10 +243,6 @@ def extract_invoice(
         Path,
         typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the PDF invoice file"),
     ],
-    model: Annotated[
-        str,
-        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
-    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
     base_url: Annotated[
         str,
         typer.Option("--base-url", help="Ollama server base URL"),
@@ -271,7 +255,6 @@ def extract_invoice(
     """Extract description, amount, and date from a PDF invoice and print a table."""
     run_extract_invoice(
         invoice_file=invoice_file,
-        model=model,
         base_url=base_url,
         auto_start_ollama=auto_start_ollama,
     )
@@ -281,12 +264,8 @@ def extract_invoice(
 def extract_statement(
     bank_statement: Annotated[
         Path,
-        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx/.xls)"),
+        typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx)"),
     ],
-    model: Annotated[
-        str,
-        typer.Option("--model", "-m", help="Ollama model name (defaults to OLLAMA_MODEL or 'bonsai-2')"),
-    ] = os.environ.get("OLLAMA_MODEL", "bonsai-2"),
     base_url: Annotated[
         str,
         typer.Option("--base-url", help="Ollama server base URL"),
@@ -306,7 +285,6 @@ def extract_statement(
     """Extract transactions from an Excel bank statement and print a table."""
     run_extract_statement(
         bank_statement=bank_statement,
-        model=model,
         base_url=base_url,
         default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,

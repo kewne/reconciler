@@ -1006,6 +1006,32 @@ def test_extract_statement_populates_fx_and_renders_fx_column(tmp_path: Path) ->
     assert any(col.header == "FX Rate" for col in table.columns)
 
 
+def test_extract_bank_transactions_rejects_xls(tmp_path: Path) -> None:
+    xls_path = tmp_path / "legacy.xls"
+    xls_path.write_bytes(b"fake xls content")
+
+    with pytest.raises(ValueError, match=r"only \.xlsx files are supported"):
+        extract_bank_transactions(xls_path, llm=None)
+
+
+def test_cli_rejects_removed_model_and_verbose_options(tmp_path: Path) -> None:
+    excel_path = tmp_path / "bank.xlsx"
+    pd.DataFrame([{"Date": "2026-01-10", "Description": "Acme", "Amount": -100.00}]).to_excel(
+        excel_path, index=False
+    )
+    inv_dir = tmp_path / "pdfs"
+    inv_dir.mkdir()
+    pdf_path = inv_dir / "inv.pdf"
+    _make_text_pdf(pdf_path, ["Acme", "Total: $100.00"])
+
+    runner = CliRunner()
+    assert runner.invoke(app, [str(excel_path), str(inv_dir), "--verbose"]).exit_code != 0
+    assert runner.invoke(app, [str(excel_path), str(inv_dir), "--model", "llama3"]).exit_code != 0
+    assert runner.invoke(extract_invoice_app, [str(pdf_path), "--model", "llama3"]).exit_code != 0
+    assert runner.invoke(extract_statement_app, [str(excel_path), "--model", "llama3"]).exit_code != 0
+
+
+
 
 
 

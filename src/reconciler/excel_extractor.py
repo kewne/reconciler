@@ -303,6 +303,8 @@ def extract_bank_transactions(
     path = Path(excel_path)
     if not path.exists():
         raise FileNotFoundError(f"Bank statement file not found: {path}")
+    if path.suffix.lower() != ".xlsx":
+        raise ValueError(f"Unsupported bank statement format '{path.suffix}': only .xlsx files are supported.")
 
     fallback_currency = (
         default_currency.strip().upper()
@@ -311,7 +313,7 @@ def extract_bank_transactions(
     )
 
     warnings: list[str] = []
-    excel_file = pd.ExcelFile(path)
+    excel_file = pd.ExcelFile(path, engine="openpyxl")
     all_transactions: list[BankTransaction] = []
     txn_counter = 1
 

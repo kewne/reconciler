@@ -1,9 +1,9 @@
 # Bank Statement & Invoice Reconciler
 
-A Python CLI agent built with **LangChain** and **Ollama** (default model: `bonsai-2`) that reconciles an Excel bank statement against a directory of PDF invoice documents.
+A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) that reconciles an Excel bank statement against a directory of PDF invoice documents.
 
 ## Features
-- **Excel Bank Statement Extraction**: Reads `.xlsx` / `.xls` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
+- **Excel Bank Statement Extraction**: Reads `.xlsx` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
 - **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`fitz`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
 - **1-to-1 and Many-to-One Reconciliation Agent**: Generates exact, near-amount, and subset-sum candidate matches (associating one or multiple bank transactions with a single invoice), then uses a LangChain `ChatOllama` model (with structured JSON fallback) to adjudicate matches and handle vendor/date variations.
 - **Console & Markdown Reporting**: Prints a rich summary table to the terminal and writes a detailed Markdown report (`reconciliation_report.md`) covering:
@@ -52,7 +52,7 @@ reconcile path/to/bank_statement.xlsx path/to/invoices_dir/
 extract-invoice path/to/invoice.pdf
 ```
 
-Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--model`, `--base-url`, and `--auto-start-ollama/--no-auto-start-ollama`).
+Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--base-url` and `--auto-start-ollama/--no-auto-start-ollama`).
 
 ### Extract transactions from a bank statement
 
@@ -60,17 +60,16 @@ Prints a table with the extracted `Description`, `Amount`, and `Date` using the 
 extract-statement path/to/bank_statement.xlsx
 ```
 
-Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`, `Amount`, `Direction`, and `Reference`) using the same extraction pipeline as `reconcile` (supports `--model`, `--base-url`, `--default-currency`, and `--auto-start-ollama/--no-auto-start-ollama`).
+Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`, `Amount`, `Direction`, and `Reference`) using the same extraction pipeline as `reconcile` (supports `--base-url`, `--default-currency`, and `--auto-start-ollama/--no-auto-start-ollama`).
 
 ### Options
-- `--model TEXT` / `OLLAMA_MODEL` env var: Ollama model name (default: `bonsai-2`)
 - `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)
 - `--output PATH`: Output Markdown report path (default: `reconciliation_report.md`)
 - `--amount-tolerance FLOAT`: Allowed amount difference for matching (default: `0.01`)
 - `--date-window-days INT`: Preferred date window in days between invoice and bank transaction (default: `14`)
 - `--max-group-size INT`: Maximum number of transactions combined in a many-to-one match (default: `5`)
 - `--default-currency TEXT`: Fallback 3-letter currency code (e.g. `EUR`, `USD`) when the bank statement has no currency
-- `--verbose`: Show detailed extraction and agent reasoning logs
+- `--auto-start-ollama/--no-auto-start-ollama`: Auto-start `ollama serve` if local Ollama is not running (default: enabled)
 
 ## Running Tests
 

@@ -255,7 +255,6 @@ def reconcile(
     date_window_days: int = 14,
     max_group_size: int = 5,
     warnings: list[str] | None = None,
-    verbose: bool = False,
 ) -> ReconciliationReport:
     """Run the LangChain + Ollama reconciliation agent and produce a ReconciliationReport."""
     report_warnings = list(warnings or [])
@@ -375,14 +374,12 @@ def reconcile(
                     json.dumps(candidate_bundle),
                 )
                 for item in decisions.decisions:
-                    result = _record_match_internal(
+                    _record_match_internal(
                         item.invoice_id,
                         item.transaction_ids,
                         item.confidence,
                         item.rationale,
                     )
-                    if verbose:
-                        report_warnings.append(f"[llm] {result}")
             except Exception as exc:
                 report_warnings.append(f"LLM reconciliation fell back to deterministic scorer ({exc}).")
 
