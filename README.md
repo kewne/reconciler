@@ -62,6 +62,15 @@ extract-statement path/to/bank_statement.xlsx
 
 Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`, `Amount`, `Direction`, and `Reference`) using the same extraction pipeline as `reconcile` (supports `--base-url`, `--default-currency`, and `--auto-start-ollama/--no-auto-start-ollama`).
 
+### Generate random invoice PDFs
+
+```bash
+generate-invoice --output path/to/invoice.pdf
+generate-invoice --output path/to/invoices_dir/ --count 5 --currency EUR --seed 42
+```
+
+Creates realistic, text-extractable random invoice PDFs (supports `--output`/`-o`, `--count`/`-n`, `--currency`/`-c`, `--seed`, and `--items`).
+
 ### Options
 - `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)
 - `--output PATH`: Output Markdown report path (default: `reconciliation_report.md`)

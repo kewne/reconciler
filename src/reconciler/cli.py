@@ -11,8 +11,10 @@ import typer
 from langchain_core.language_models.chat_models import BaseChatModel
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
 
 from reconciler.excel_extractor import extract_bank_transactions
+from reconciler.invoice_generator import GeneratedInvoice, generate_random_invoice_pdf
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
@@ -39,6 +41,12 @@ extract_invoice_app = typer.Typer(
 extract_statement_app = typer.Typer(
     name="extract-statement",
     help="Extract transactions from an Excel bank statement.",
+    add_completion=False,
+)
+
+generate_invoice_app = typer.Typer(
+    name="generate-invoice",
+    help="Generate one or more random invoice PDF documents.",
     add_completion=False,
 )
 
@@ -181,6 +189,52 @@ def run_extract_statement(
         return transactions
 
 
+def run_generate_invoices(
+    output: Path | None = None,
+    count: int = 1,
+    currency: str | None = None,
+    seed: int | None = None,
+    items: int | None = None,
+    console: Console | None = None,
+) -> list[tuple[Path, GeneratedInvoice]]:
+    """Generate one or more random invoice PDFs and print a summary table."""
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    if count > 1 and output is not None and output.suffix.lower() == ".pdf":
+        raise ValueError("When generating multiple invoices (--count > 1), --output must be a directory.")
+
+    out = console or Console()
+    results: list[tuple[Path, GeneratedInvoice]] = []
+    for idx in range(count):
+        item_seed = seed + idx if seed is not None else None
+        pdf_path, invoice = generate_random_invoice_pdf(
+            output_path=output,
+            seed=item_seed,
+            currency=currency,
+            num_items=items,
+        )
+        results.append((pdf_path, invoice))
+
+    table = Table(title="Generated Invoice PDFs")
+    table.add_column("File", style="cyan")
+    table.add_column("Invoice #")
+    table.add_column("Vendor")
+    table.add_column("Date")
+    table.add_column("Due Date")
+    table.add_column("Total", justify="right", style="green")
+    for pdf_path, invoice in results:
+        table.add_row(
+            str(pdf_path),
+            invoice.invoice_number,
+            invoice.vendor,
+            invoice.invoice_date.isoformat(),
+            invoice.due_date.isoformat(),
+            f"{invoice.total_amount:,.2f} {invoice.currency}",
+        )
+    out.print(table)
+    return results
+
+
 @app.command()
 def main(
     bank_statement: Annotated[
@@ -288,6 +342,41 @@ def extract_statement(
         base_url=base_url,
         default_currency=default_currency,
         auto_start_ollama=auto_start_ollama,
+    )
+
+
+@generate_invoice_app.command()
+def generate_invoice(
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Output PDF file path or directory (defaults to current directory)"),
+    ] = None,
+    count: Annotated[
+        int,
+        typer.Option("--count", "-n", min=1, help="Number of random invoice PDFs to generate"),
+    ] = 1,
+    currency: Annotated[
+        str | None,
+        typer.Option("--currency", "-c", help="3-letter currency code (e.g. USD, EUR, GBP); random if omitted"),
+    ] = None,
+    seed: Annotated[
+        int | None,
+        typer.Option("--seed", help="Optional integer seed for reproducible invoice generation"),
+    ] = None,
+    items: Annotated[
+        int | None,
+        typer.Option("--items", min=1, help="Number of line items per invoice (random 1-5 if omitted)"),
+    ] = None,
+) -> None:
+    """Generate one or more random invoice PDF documents."""
+    if count > 1 and output is not None and output.suffix.lower() == ".pdf":
+        raise typer.BadParameter("When --count > 1, --output must be a directory, not a .pdf file.")
+    run_generate_invoices(
+        output=output,
+        count=count,
+        currency=currency,
+        seed=seed,
+        items=items,
     )
 
 

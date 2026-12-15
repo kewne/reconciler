@@ -32,6 +32,7 @@ dev = [
 reconcile = "reconciler.cli:app"
 extract-invoice = "reconciler.cli:extract_invoice_app"
 extract-statement = "reconciler.cli:extract_statement_app"
+generate-invoice = "reconciler.cli:generate_invoice_app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
