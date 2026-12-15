@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from reconciler.cli import app, extract_invoice_app, extract_statement_app
 from reconciler.excel_extractor import extract_bank_transactions
-from reconciler.matcher import generate_candidates_for_transaction, reconcile
+from reconciler.matcher import generate_candidates_for_invoice, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
 from reconciler.pdf_extractor import extract_invoices_from_directory
 from reconciler.reporter import build_transactions_table, render_markdown_report, write_markdown_report
@@ -160,7 +160,7 @@ def test_extract_invoices_text_and_scanned_fallback(tmp_path: Path) -> None:
     assert by_name["scanned_2002.pdf"].total_amount == 300.0
 
 
-def test_reconcile_one_to_one_and_unmatched() -> None:
+def test_reconcile_one_to_one_many_to_one_and_unmatched() -> None:
     txns = [
         BankTransaction(
             transaction_id="TXN-001",
@@ -169,14 +169,34 @@ def test_reconcile_one_to_one_and_unmatched() -> None:
             amount=1250.00,
             raw_amount=-1250.00,
             direction="debit",
+            currency="EUR",
         ),
         BankTransaction(
             transaction_id="TXN-002",
+            transaction_date=date(2026, 1, 12),
+            description="COBRANCA VIA VERDE",
+            amount=3.90,
+            raw_amount=-3.90,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-003",
+            transaction_date=date(2026, 1, 15),
+            description="COBRANCA VIA VERDE",
+            amount=1.49,
+            raw_amount=-1.49,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-004",
             transaction_date=date(2026, 1, 20),
             description="Unrecognized Coffee Shop",
             amount=18.50,
             raw_amount=-18.50,
             direction="debit",
+            currency="EUR",
         ),
     ]
     invoices = [
@@ -188,20 +208,39 @@ def test_reconcile_one_to_one_and_unmatched() -> None:
             vendor="Acme Cloud",
             invoice_date=date(2026, 1, 5),
             total_amount=1250.00,
+            currency="EUR",
         ),
         InvoiceDocument(
             invoice_id="INV-002",
+            filename="extrato_via_verde.pdf",
+            file_path="/tmp/extrato_via_verde.pdf",
+            invoice_number="VV-2026",
+            vendor="VIA VERDE",
+            invoice_date=date(2026, 1, 15),
+            total_amount=5.39,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-003",
             filename="orphan_delta.pdf",
             file_path="/tmp/orphan_delta.pdf",
             invoice_number="D-999",
             vendor="Delta Consulting",
             invoice_date=date(2026, 1, 9),
             total_amount=999.00,
+            currency="EUR",
         ),
     ]
 
-    cands_txn1 = generate_candidates_for_transaction(txns[0], invoices)
-    assert any(c.match_type == "one_to_one" and c.invoice_id == "INV-001" for c in cands_txn1)
+    # Verify candidate generation finds 1-to-1 for INV-001 and many-to-one for INV-002
+    cands_inv1 = generate_candidates_for_invoice(invoices[0], txns)
+    assert any(c.match_type == "one_to_one" and c.transaction_ids == ["TXN-001"] for c in cands_inv1)
+
+    cands_inv2 = generate_candidates_for_invoice(invoices[1], txns)
+    assert any(
+        c.match_type == "many_to_one" and set(c.transaction_ids) == {"TXN-002", "TXN-003"}
+        for c in cands_inv2
+    )
 
     # Exercise single-shot LLM adjudication with FakeToolCallingLLM
     fake_agent_llm = FakeToolCallingLLM(
@@ -209,8 +248,10 @@ def test_reconcile_one_to_one_and_unmatched() -> None:
             AIMessage(
                 content=(
                     '{"decisions": ['
-                    '{"transaction_id": "TXN-001", "invoice_id": "INV-001", "confidence": "high", '
-                    '"rationale": "Exact amount and invoice number INV-1001 match."}'
+                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001"], "confidence": "high", '
+                    '"rationale": "Exact amount and invoice number INV-1001 match."}, '
+                    '{"invoice_id": "INV-002", "transaction_ids": ["TXN-002", "TXN-003"], "confidence": "high", '
+                    '"rationale": "Via Verde charges 3.90 + 1.49 sum to 5.39 EUR."}'
                     "]}"
                 )
             ),
@@ -227,15 +268,124 @@ def test_reconcile_one_to_one_and_unmatched() -> None:
     )
 
     assert fake_agent_llm._idx == 1
-    assert len(report.matches) == 1
+    assert len(report.matches) == 2
     assert report.matches[0].match_type == "one_to_one"
-    assert [t.transaction_id for t in report.unmatched_transactions] == ["TXN-002"]
-    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-002"]
+    assert report.matches[1].match_type == "many_to_one"
+    assert [t.transaction_id for t in report.matches[1].transactions] == ["TXN-002", "TXN-003"]
+    assert [t.transaction_id for t in report.unmatched_transactions] == ["TXN-004"]
+    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-003"]
 
     md = render_markdown_report(report)
+    assert "- **Matched Transactions**: 3" in md
+    assert "- **Matched Invoice Documents**: 2" in md
     assert "acme_1001.pdf" in md
+    assert md.count("extrato_via_verde.pdf") == 2
+    assert "Matched (many_to_one)" in md
     assert "Unrecognized Coffee Shop" in md
     assert "orphan_delta.pdf" in md
+
+
+def test_many_to_one_direction_guard_same_day_fees_and_no_txn_reuse() -> None:
+    fee_txns = [
+        BankTransaction(
+            transaction_id="TXN-1",
+            transaction_date=date(2026, 10, 3),
+            description="IMP SELO S/ COMISSAO",
+            amount=0.01,
+            raw_amount=-0.01,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-2",
+            transaction_date=date(2026, 10, 3),
+            description="COMISSAO SERVICO MOEDA ESTRANGEIRA",
+            amount=0.23,
+            raw_amount=-0.23,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-3",
+            transaction_date=date(2026, 10, 3),
+            description="IMP SELO S/ COMISSAO PROC",
+            amount=0.02,
+            raw_amount=-0.02,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-4",
+            transaction_date=date(2026, 10, 3),
+            description="COMISSAO PROC TRANSACAO",
+            amount=0.42,
+            raw_amount=-0.42,
+            direction="debit",
+            currency="EUR",
+        ),
+        # Mixed credit transaction should never be grouped with a debit
+        BankTransaction(
+            transaction_id="TXN-CREDIT",
+            transaction_date=date(2026, 10, 3),
+            description="REFUND",
+            amount=0.42,
+            raw_amount=0.42,
+            direction="credit",
+            currency="EUR",
+        ),
+    ]
+    fee_inv = InvoiceDocument(
+        invoice_id="INV-FEE",
+        filename="fatura_novobanco_2026-10-03.pdf",
+        file_path="/tmp/fatura_novobanco_2026-10-03.pdf",
+        vendor="O Novo Banco, S.A.",
+        invoice_date=date(2026, 10, 3),
+        total_amount=0.68,
+        currency="EUR",
+    )
+
+    cands = generate_candidates_for_invoice(fee_inv, fee_txns)
+    assert any(
+        c.match_type == "many_to_one" and set(c.transaction_ids) == {"TXN-1", "TXN-2", "TXN-3", "TXN-4"}
+        for c in cands
+    )
+    assert all("TXN-CREDIT" not in c.transaction_ids for c in cands)
+
+    # Attempting to reuse a transaction across two invoices must be rejected
+    second_inv = InvoiceDocument(
+        invoice_id="INV-DUP",
+        filename="dup.pdf",
+        file_path="/tmp/dup.pdf",
+        vendor="Other",
+        invoice_date=date(2026, 10, 3),
+        total_amount=0.42,
+        currency="EUR",
+    )
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"decisions": ['
+                    '{"invoice_id": "INV-FEE", "transaction_ids": ["TXN-1", "TXN-2", "TXN-3", "TXN-4"], '
+                    '"confidence": "high", "rationale": "Bank fees sum to 0.68."}, '
+                    '{"invoice_id": "INV-DUP", "transaction_ids": ["TXN-4"], '
+                    '"confidence": "high", "rationale": "Duplicate attempt."}'
+                    "]}"
+                )
+            )
+        ]
+    )
+    report = reconcile(
+        transactions=fee_txns[:4],
+        invoices=[fee_inv, second_inv],
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=fake_llm,
+    )
+    assert len(report.matches) == 1
+    assert report.matches[0].invoice.invoice_id == "INV-FEE"
+    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-DUP"]
 
 
 def test_cli_end_to_end_writes_markdown_report(tmp_path: Path, monkeypatch: Any) -> None:
@@ -773,19 +923,52 @@ def test_cross_currency_matching_with_exchange_rate() -> None:
         currency="USD",
     )
 
-    cands = generate_candidates_for_transaction(github_txn, [github_inv])
+    cands = generate_candidates_for_invoice(github_inv, [github_txn])
     assert len(cands) == 1
-    assert cands[0].invoice_id == "INV-003"
-    assert cands[0].total_invoice_amount == 16.78
+    assert cands[0].transaction_ids == ["TXN-019"]
+    assert cands[0].total_transaction_amount == 19.00
     assert cands[0].amount_diff == 0.0
     assert "0.883158" in cands[0].reason or "0.8831578" in cands[0].reason
 
-    # Inverse rate convention (USD per EUR: 19.00 / 1.1323 = 16.78 EUR)
+    # Inverse rate convention (USD per EUR: 16.78 * 1.1323 = 19.00 USD)
     inverse_txn = github_txn.model_copy(update={"exchange_rate": 1.1323})
-    inv_cands = generate_candidates_for_transaction(inverse_txn, [github_inv])
+    inv_cands = generate_candidates_for_invoice(github_inv, [inverse_txn])
     assert len(inv_cands) == 1
-    assert inv_cands[0].total_invoice_amount == 16.78
+    assert inv_cands[0].total_transaction_amount == 19.00
     assert inv_cands[0].amount_diff == 0.0
+
+    # Many-to-one foreign currency transactions summing to 19.00 USD
+    split_txns = [
+        BankTransaction(
+            transaction_id="TXN-A",
+            transaction_date=date(2026, 10, 3),
+            description="GITHUB, INC 10,00 USD CAMBIO 0,8831578",
+            amount=8.83,
+            raw_amount=-8.83,
+            direction="debit",
+            currency="EUR",
+            exchange_rate=0.8831578,
+            original_amount=10.00,
+            original_currency="USD",
+        ),
+        BankTransaction(
+            transaction_id="TXN-B",
+            transaction_date=date(2026, 10, 4),
+            description="GITHUB, INC 9,00 USD CAMBIO 0,8831578",
+            amount=7.95,
+            raw_amount=-7.95,
+            direction="debit",
+            currency="EUR",
+            exchange_rate=0.8831578,
+            original_amount=9.00,
+            original_currency="USD",
+        ),
+    ]
+    many_cands = generate_candidates_for_invoice(github_inv, split_txns)
+    assert any(
+        c.match_type == "many_to_one" and set(c.transaction_ids) == {"TXN-A", "TXN-B"}
+        for c in many_cands
+    )
 
     # Without an exchange rate, mismatched known currencies must not match raw amounts
     no_fx_txn = BankTransaction(
@@ -797,7 +980,7 @@ def test_cross_currency_matching_with_exchange_rate() -> None:
         direction="debit",
         currency="EUR",
     )
-    assert generate_candidates_for_transaction(no_fx_txn, [github_inv]) == []
+    assert generate_candidates_for_invoice(github_inv, [no_fx_txn]) == []
 
 
 def test_extract_statement_populates_fx_and_renders_fx_column(tmp_path: Path) -> None:

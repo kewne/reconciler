@@ -126,8 +126,9 @@ def _escape_md(value: object) -> str:
 def render_markdown_report(report: ReconciliationReport) -> str:
     """Render a ReconciliationReport as a structured Markdown document."""
     match_by_txn_id: dict[str, TransactionMatch] = {
-        m.transaction.transaction_id: m for m in report.matches
+        txn.transaction_id: m for m in report.matches for txn in m.transactions
     }
+    matched_txn_count = sum(len(m.transactions) for m in report.matches)
     matched_invoice_count = len(report.matches)
 
     lines: list[str] = [
@@ -138,7 +139,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
         f"- **Invoices Directory**: `{report.invoices_dir}`",
         f"- **Ollama Model**: `{report.model_name}`",
         f"- **Total Bank Transactions**: {len(report.transactions)}",
-        f"- **Matched Transactions**: {len(report.matches)}",
+        f"- **Matched Transactions**: {matched_txn_count}",
         f"- **Unmatched Transactions**: {len(report.unmatched_transactions)}",
         f"- **Total Invoice Documents**: {len(report.invoices)}",
         f"- **Matched Invoice Documents**: {matched_invoice_count}",
@@ -243,12 +244,13 @@ def print_console_report(
 ) -> None:
     """Display a rich summary of the reconciliation results in the terminal."""
     out = console or Console()
+    matched_txn_count = sum(len(m.transactions) for m in report.matches)
     matched_invoice_count = len(report.matches)
 
     out.print(
         Panel.fit(
             f"[bold]Transactions:[/bold] {len(report.transactions)} total | "
-            f"[green]{len(report.matches)} matched[/green] | "
+            f"[green]{matched_txn_count} matched[/green] | "
             f"[yellow]{len(report.unmatched_transactions)} unmatched[/yellow]\n"
             f"[bold]Invoices:[/bold] {len(report.invoices)} total | "
             f"[green]{matched_invoice_count} matched[/green] | "
@@ -265,7 +267,7 @@ def print_console_report(
     txn_table.add_column("Amount", justify="right", no_wrap=True)
     txn_table.add_column("Matched Document(s)", style="green")
 
-    match_by_txn_id = {m.transaction.transaction_id: m for m in report.matches}
+    match_by_txn_id = {txn.transaction_id: m for m in report.matches for txn in m.transactions}
     for txn in report.transactions:
         match = match_by_txn_id.get(txn.transaction_id)
         if match:
