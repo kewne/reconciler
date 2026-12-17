@@ -1,0 +1,15 @@
+{
+  "total_transactions": 5,
+  "total_invoices": 1,
+  "matched_transactions": 3,
+  "unmatched_transactions": 2,
+  "matched_invoices": 1,
+  "unmatched_invoices": 0,
+  "matches": [
+    {
+      "invoice": "invoice.pdf",
+      "match_type": "many_to_one",
+      "description": "NORDIC LOGISTICS GROUP SA"
+    }
+  ]
+}
