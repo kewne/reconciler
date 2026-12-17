@@ -1031,6 +1031,360 @@ def test_cli_rejects_removed_model_and_verbose_options(tmp_path: Path) -> None:
     assert runner.invoke(extract_statement_app, [str(excel_path), "--model", "llama3"]).exit_code != 0
 
 
+def test_exact_amount_matches_without_vendor_token_overlap() -> None:
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 10, 14),
+            description="PAG SERVICOS ENT 21312",
+            amount=84.50,
+            raw_amount=-84.50,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-002",
+            transaction_date=date(2026, 10, 3),
+            description="IMP SELO S/ COMISSAO",
+            amount=0.01,
+            raw_amount=-0.01,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-003",
+            transaction_date=date(2026, 10, 3),
+            description="COMISSAO SERVICO MOEDA ESTRANGEIRA",
+            amount=0.23,
+            raw_amount=-0.23,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-004",
+            transaction_date=date(2026, 10, 3),
+            description="IMP SELO S/ COMISSAO PROC",
+            amount=0.02,
+            raw_amount=-0.02,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-005",
+            transaction_date=date(2026, 10, 3),
+            description="COMISSAO PROC TRANSACAO",
+            amount=0.42,
+            raw_amount=-0.42,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-006",
+            transaction_date=date(2026, 10, 20),
+            description="COMPRA CARTAO 9999",
+            amount=50.00,
+            raw_amount=-50.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-001",
+            filename="fatura_energia_2026-10.pdf",
+            file_path="/tmp/fatura_energia_2026-10.pdf",
+            vendor="Energia Comercializadora SA",
+            invoice_date=date(2026, 10, 10),
+            total_amount=84.50,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-002",
+            filename="fatura_banco_2026-10-03.pdf",
+            file_path="/tmp/fatura_banco_2026-10-03.pdf",
+            vendor="O Novo Banco, S.A.",
+            invoice_date=date(2026, 10, 3),
+            total_amount=0.68,
+            currency="EUR",
+        ),
+        # Two competing invoices with identical amount and no text overlap should stay unmatched
+        InvoiceDocument(
+            invoice_id="INV-003",
+            filename="fatura_a.pdf",
+            file_path="/tmp/fatura_a.pdf",
+            vendor="Vendor Alpha",
+            invoice_date=date(2026, 10, 19),
+            total_amount=50.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-004",
+            filename="fatura_b.pdf",
+            file_path="/tmp/fatura_b.pdf",
+            vendor="Vendor Beta",
+            invoice_date=date(2026, 10, 19),
+            total_amount=50.00,
+            currency="EUR",
+        ),
+    ]
+
+    # Simulate an overly conservative LLM that returns no decisions
+    conservative_llm = FakeToolCallingLLM(responses=[AIMessage(content='{"decisions": []}')])
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=conservative_llm,
+    )
+
+    matched_by_inv = {m.invoice.invoice_id: [t.transaction_id for t in m.transactions] for m in report.matches}
+    assert matched_by_inv["INV-001"] == ["TXN-001"]
+    assert set(matched_by_inv["INV-002"]) == {"TXN-002", "TXN-003", "TXN-004", "TXN-005"}
+    assert "INV-003" not in matched_by_inv
+    assert "INV-004" not in matched_by_inv
+    assert any("INV-003" in w and "ambiguous" in w for w in report.warnings)
+
+
+def test_invoice_currency_none_and_eur_guard_against_usd_default(tmp_path: Path) -> None:
+    from reconciler.pdf_extractor import _heuristic_invoice_parse
+
+    assert _heuristic_invoice_parse("Fornecedor\nTotal: 99,00 €").currency == "EUR"
+    assert _heuristic_invoice_parse("Fornecedor\nTotal: 99,00").currency is None
+
+    inv_dir = tmp_path / "invoices"
+    inv_dir.mkdir()
+    _make_text_pdf(
+        inv_dir / "no_currency.pdf",
+        ["Loja Local Lda", "Data: 14-10-2026", "Total a Pagar: 42,00"],
+    )
+    _make_text_pdf(
+        inv_dir / "euro_invoice.pdf",
+        ["Fornecedor Europeu", "Data: 15-10-2026", "Total a Pagar: 99,00 EUR"],
+    )
+
+    # Heuristic path leaves currency=None when no currency symbol is present
+    heuristic_invs, _ = extract_invoices_from_directory(inv_dir, llm=None)
+    by_name = {i.filename: i for i in heuristic_invs}
+    assert by_name["no_currency.pdf"].currency is None
+    assert by_name["euro_invoice.pdf"].currency == "EUR"
+
+    # Even if an LLM falsely returns "USD" for a €-only invoice, EUR text evidence wins
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"invoice_number": null, "vendor": "Fornecedor Europeu", '
+                    '"invoice_date": "2026-10-15", "due_date": null, "total_amount": 99.0, '
+                    '"currency": "USD", "notes": null}'
+                )
+            ),
+            AIMessage(
+                content=(
+                    '{"invoice_number": null, "vendor": "Loja Local Lda", '
+                    '"invoice_date": "2026-10-14", "due_date": null, "total_amount": 42.0, '
+                    '"currency": null, "notes": null}'
+                )
+            ),
+        ]
+    )
+    llm_invs, _ = extract_invoices_from_directory(inv_dir, llm=fake_llm)
+    llm_by_name = {i.filename: i for i in llm_invs}
+    assert llm_by_name["euro_invoice.pdf"].currency == "EUR"
+    assert llm_by_name["no_currency.pdf"].currency is None
+
+    # Invoice with currency=None matches a EUR bank transaction cleanly
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 10, 14),
+            description="COMPRA LOJA LOCAL",
+            amount=42.00,
+            raw_amount=-42.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-002",
+            transaction_date=date(2026, 10, 15),
+            description="COMPRA FORNECEDOR",
+            amount=99.00,
+            raw_amount=-99.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    report = reconcile(
+        transactions=txns,
+        invoices=llm_invs,
+        bank_statement_path="statement.xlsx",
+        invoices_dir=str(inv_dir),
+        model_name="bonsai-2",
+        llm=None,
+    )
+    assert len(report.matches) == 2
+
+    # Explicit USD vs EUR mismatch without FX emits a clear diagnostic warning
+    usd_inv = InvoiceDocument(
+        invoice_id="INV-USD",
+        filename="usd_only.pdf",
+        file_path="/tmp/usd_only.pdf",
+        vendor="US Vendor",
+        invoice_date=date(2026, 10, 14),
+        total_amount=42.00,
+        currency="USD",
+    )
+    mismatch_report = reconcile(
+        transactions=txns[:1],
+        invoices=[usd_inv],
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=None,
+    )
+    assert mismatch_report.matches == []
+    assert any("currency mismatch" in w for w in mismatch_report.warnings)
+
+
+def test_european_date_parsing_and_billing_cycle_date_scoring() -> None:
+    from reconciler.llm import parse_flexible_date
+    from reconciler.matcher import _date_score
+
+    assert parse_flexible_date("03/10/2026") == date(2026, 10, 3)
+    assert parse_flexible_date("09-10-2026") == date(2026, 10, 9)
+    assert parse_flexible_date("14.10.2026") == date(2026, 10, 14)
+
+    txn = BankTransaction(
+        transaction_id="TXN-001",
+        transaction_date=date(2026, 10, 3),
+        description="DEBITO DIRETO",
+        amount=19.00,
+        raw_amount=-19.00,
+        direction="debit",
+        currency="EUR",
+    )
+    eom_inv = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="monthly_statement.pdf",
+        file_path="/tmp/monthly_statement.pdf",
+        vendor="Cloud Provider",
+        invoice_date=date(2026, 10, 31),
+        total_amount=19.00,
+        currency="EUR",
+    )
+    assert _date_score([txn], eom_inv, date_window_days=14) >= 0.65
+
+    report = reconcile(
+        transactions=[txn],
+        invoices=[eom_inv],
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=None,
+    )
+    assert len(report.matches) == 1
+    assert report.matches[0].transactions[0].transaction_id == "TXN-001"
+
+
+def test_accent_normalized_tokenization_and_exact_amount_priority() -> None:
+    from reconciler.matcher import _text_similarity
+
+    inv = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="fatura_saude_2026-10.pdf",
+        file_path="/tmp/fatura_saude_2026-10.pdf",
+        vendor="Tranquilidade Saúde, S.A.",
+        invoice_date=date(2026, 10, 10),
+        total_amount=100.00,
+        currency="EUR",
+    )
+    exact_no_text = BankTransaction(
+        transaction_id="TXN-EXACT",
+        transaction_date=date(2026, 10, 12),
+        description="PAG SERVICOS ENT 11111",
+        amount=100.00,
+        raw_amount=-100.00,
+        direction="debit",
+        currency="EUR",
+    )
+    approx_with_text = BankTransaction(
+        transaction_id="TXN-APPROX",
+        transaction_date=date(2026, 10, 12),
+        description="TRANQUILIDADE SAUDE 2026",
+        amount=101.50,
+        raw_amount=-101.50,
+        direction="debit",
+        currency="EUR",
+    )
+
+    assert _text_similarity([approx_with_text], inv) > 0.5
+    cands = generate_candidates_for_invoice(inv, [approx_with_text, exact_no_text])
+    assert cands[0].transaction_ids == ["TXN-EXACT"]
+    assert cands[0].amount_diff == 0.0
+
+
+def test_batched_llm_adjudication_for_many_invoices() -> None:
+    txns = [
+        BankTransaction(
+            transaction_id=f"TXN-{i:03d}",
+            transaction_date=date(2026, 10, i),
+            description=f"VENDOR {i}",
+            amount=float(10 * i),
+            raw_amount=-float(10 * i),
+            direction="debit",
+            currency="EUR",
+        )
+        for i in range(1, 7)
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id=f"INV-{i:03d}",
+            filename=f"inv_{i}.pdf",
+            file_path=f"/tmp/inv_{i}.pdf",
+            vendor=f"Vendor {i}",
+            invoice_date=date(2026, 10, i),
+            total_amount=float(10 * i),
+            currency="EUR",
+        )
+        for i in range(1, 7)
+    ]
+
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"decisions": ['
+                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001"], "confidence": "high", "rationale": "m1"},'
+                    '{"invoice_id": "INV-002", "transaction_ids": ["TXN-002"], "confidence": "high", "rationale": "m2"},'
+                    '{"invoice_id": "INV-003", "transaction_ids": ["TXN-003"], "confidence": "high", "rationale": "m3"},'
+                    '{"invoice_id": "INV-004", "transaction_ids": ["TXN-004"], "confidence": "high", "rationale": "m4"}'
+                    "]}"
+                )
+            ),
+            AIMessage(
+                content=(
+                    '{"decisions": ['
+                    '{"invoice_id": "INV-005", "transaction_ids": ["TXN-005"], "confidence": "high", "rationale": "m5"},'
+                    '{"invoice_id": "INV-006", "transaction_ids": ["TXN-006"], "confidence": "high", "rationale": "m6"}'
+                    "]}"
+                )
+            ),
+        ]
+    )
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=fake_llm,
+    )
+    assert fake_llm._idx == 2
+    assert len(report.matches) == 6
+    assert report.unmatched_invoices == []
+
+
 
 
 

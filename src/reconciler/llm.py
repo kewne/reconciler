@@ -205,11 +205,12 @@ def parse_flexible_date(value: Any) -> date | None:
         return None
     for fmt in (
         "%Y-%m-%d",
-        "%m/%d/%Y",
-        "%d/%m/%Y",
         "%Y/%m/%d",
-        "%m-%d-%Y",
+        "%d/%m/%Y",
         "%d-%m-%Y",
+        "%d.%m.%Y",
+        "%m/%d/%Y",
+        "%m-%d-%Y",
         "%b %d, %Y",
         "%B %d, %Y",
         "%d %b %Y",

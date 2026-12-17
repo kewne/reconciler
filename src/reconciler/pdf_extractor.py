@@ -32,7 +32,7 @@ class InvoiceExtractionSchema(BaseModel):
     invoice_date: str | None = Field(default=None, description="Invoice issue date (YYYY-MM-DD preferred)")
     due_date: str | None = Field(default=None, description="Payment due date (YYYY-MM-DD preferred)")
     total_amount: float | None = Field(default=None, description="Total invoice amount due")
-    currency: str = Field(default="USD", description="3-letter currency code (e.g. USD, EUR)")
+    currency: str | None = Field(default=None, description="3-letter currency code (e.g. USD, EUR) if present, else null")
     notes: str | None = Field(default=None, description="Brief summary of line items or payment terms")
 
 
@@ -130,7 +130,14 @@ def _heuristic_invoice_parse(text: str) -> InvoiceExtractionSchema:
         text,
         re.IGNORECASE,
     )
-    currency = "EUR" if ("€" in text or re.search(r"\bEUR\b", text)) else "USD"
+    if "€" in text or re.search(r"\bEUR\b", text, re.IGNORECASE):
+        currency: str | None = "EUR"
+    elif "£" in text or re.search(r"\bGBP\b", text, re.IGNORECASE):
+        currency = "GBP"
+    elif "$" in text or re.search(r"\bUSD\b", text, re.IGNORECASE):
+        currency = "USD"
+    else:
+        currency = None
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     vendor_guess = None
@@ -208,13 +215,24 @@ def extract_invoice_from_pdf(
         user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{_prepare_invoice_text(text)}"
         try:
             llm_parsed = invoke_structured(llm, InvoiceExtractionSchema, system_prompt, user_prompt)
+            llm_ccy = llm_parsed.currency.strip().upper() if llm_parsed.currency and llm_parsed.currency.strip() else None
+            # If the LLM returned USD when the PDF text has explicit EUR markers and no USD markers, prefer EUR.
+            if (
+                llm_ccy == "USD"
+                and heuristic.currency == "EUR"
+                and "$" not in text
+                and not re.search(r"\bUSD\b", text, re.IGNORECASE)
+            ):
+                resolved_ccy: str | None = "EUR"
+            else:
+                resolved_ccy = llm_ccy or heuristic.currency
             parsed = InvoiceExtractionSchema(
                 invoice_number=llm_parsed.invoice_number or heuristic.invoice_number,
                 vendor=llm_parsed.vendor or heuristic.vendor,
                 invoice_date=llm_parsed.invoice_date or heuristic.invoice_date,
                 due_date=llm_parsed.due_date,
                 total_amount=llm_parsed.total_amount if llm_parsed.total_amount is not None else heuristic.total_amount,
-                currency=llm_parsed.currency or "USD",
+                currency=resolved_ccy,
                 notes=llm_parsed.notes,
             )
         except Exception as exc:
@@ -230,7 +248,7 @@ def extract_invoice_from_pdf(
             invoice_date=parse_flexible_date(parsed.invoice_date),
             due_date=parse_flexible_date(parsed.due_date),
             total_amount=round(parsed.total_amount, 2) if parsed.total_amount is not None else None,
-            currency=parsed.currency.upper() if parsed.currency else "USD",
+            currency=parsed.currency.upper() if parsed.currency else None,
             extraction_method=method,
             notes=parsed.notes,
         ),

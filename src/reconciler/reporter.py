@@ -37,11 +37,7 @@ def build_invoice_table(invoice: InvoiceDocument) -> Table:
     table.add_column("Amount", justify="right", no_wrap=True)
     table.add_column("Date", no_wrap=True)
 
-    amount_str = (
-        f"{invoice.total_amount:,.2f} {invoice.currency}"
-        if invoice.total_amount is not None
-        else "—"
-    )
+    amount_str = _format_amount(invoice.total_amount, invoice.currency)
     table.add_row(
         format_invoice_description(invoice),
         amount_str,
@@ -209,7 +205,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
             ]
         )
         for inv in report.unmatched_invoices:
-            amt_str = f"{inv.total_amount:,.2f} {inv.currency}" if inv.total_amount is not None else "—"
+            amt_str = _format_amount(inv.total_amount, inv.currency)
             lines.append(
                 f"| {_escape_md(inv.invoice_id)} "
                 f"| {_escape_md(inv.filename)} "
@@ -305,7 +301,7 @@ def print_console_report(
         unmatched_inv_table.add_column("Vendor")
         unmatched_inv_table.add_column("Amount", justify="right")
         for inv in report.unmatched_invoices:
-            amt = f"{inv.total_amount:,.2f} {inv.currency}" if inv.total_amount is not None else "—"
+            amt = _format_amount(inv.total_amount, inv.currency)
             unmatched_inv_table.add_row(
                 inv.invoice_id,
                 inv.filename,

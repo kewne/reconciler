@@ -48,7 +48,7 @@ class InvoiceDocument(BaseModel):
     invoice_date: date | None = Field(default=None, description="Invoice issue date")
     due_date: date | None = Field(default=None, description="Payment due date")
     total_amount: float | None = Field(default=None, description="Total amount due on the invoice")
-    currency: str = Field(default="USD", description="3-letter currency code if known")
+    currency: str | None = Field(default=None, description="3-letter currency code if known")
     extraction_method: Literal["text", "ocr", "vision", "failed"] = Field(
         default="text",
         description="How text was extracted from the PDF",
