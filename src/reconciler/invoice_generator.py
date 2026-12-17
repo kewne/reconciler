@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import random
 from datetime import date, timedelta
 from pathlib import Path
 
 import fitz  # PyMuPDF
+from PIL import Image, ImageChops, ImageEnhance
 from pydantic import BaseModel, Field
 
 CURRENCY_SYMBOLS: dict[str, str] = {
@@ -57,6 +59,16 @@ class InvoiceLineItem(BaseModel):
     quantity: int = Field(ge=1)
     unit_price: float = Field(ge=0.0)
     line_total: float = Field(ge=0.0)
+
+
+class ScanOptions(BaseModel):
+    """Options controlling rasterized scanned-invoice simulation."""
+
+    dpi: int = Field(default=200, ge=72, le=600)
+    max_skew_degrees: float = Field(default=1.2, ge=0.0, le=10.0)
+    noise_intensity: float = Field(default=6.0, ge=0.0, le=50.0)
+    jpeg_quality: int = Field(default=80, ge=10, le=100)
+    seed: int | None = None
 
 
 class GeneratedInvoice(BaseModel):
@@ -170,8 +182,75 @@ def generate_random_invoice_data(
     )
 
 
-def render_invoice_pdf(invoice: GeneratedInvoice, output_path: Path) -> Path:
-    """Render a GeneratedInvoice into a styled A4 PDF using PyMuPDF."""
+def _apply_scan_effects(image: Image.Image, scan_opts: ScanOptions, rng: random.Random) -> bytes:
+    """Apply subtle scanned-document effects to a rendered page image and encode as JPEG."""
+    img = image.convert("RGB")
+
+    if scan_opts.max_skew_degrees > 0:
+        angle = rng.uniform(-scan_opts.max_skew_degrees, scan_opts.max_skew_degrees)
+        img = img.rotate(
+            angle,
+            resample=Image.Resampling.BICUBIC,
+            expand=False,
+            fillcolor=(248, 247, 244),
+        )
+
+    if scan_opts.noise_intensity > 0:
+        img = ImageEnhance.Brightness(img).enhance(rng.uniform(0.97, 1.02))
+        img = ImageEnhance.Contrast(img).enhance(rng.uniform(0.95, 1.05))
+
+        # Tile a small deterministic paper-grain patch for fast, reproducible noise.
+        tile_size = 128
+        max_drop = min(255.0, scan_opts.noise_intensity * 2.0)
+        mean_val = 255.0 - scan_opts.noise_intensity * 0.4
+        tile_bytes = bytes(
+            max(int(255.0 - max_drop), min(255, int(rng.gauss(mean_val, scan_opts.noise_intensity))))
+            for _ in range(tile_size * tile_size)
+        )
+        tile = Image.frombytes("L", (tile_size, tile_size), tile_bytes)
+        grain = Image.new("L", img.size)
+        for top in range(0, img.height, tile_size):
+            for left in range(0, img.width, tile_size):
+                grain.paste(tile, (left, top))
+        img = ImageChops.multiply(img, grain.convert("RGB"))
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=scan_opts.jpeg_quality, optimize=True)
+    return buf.getvalue()
+
+
+def _rasterize_as_scanned_pdf(source_doc: fitz.Document, scan_opts: ScanOptions) -> fitz.Document:
+    """Convert every page of `source_doc` into a raster-only scanned-style PDF."""
+    rng = random.Random(scan_opts.seed)
+    raster_doc = fitz.open()
+    try:
+        for source_page in source_doc:
+            pix = source_page.get_pixmap(dpi=scan_opts.dpi, colorspace=fitz.csRGB, alpha=False)
+            page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            jpeg_bytes = _apply_scan_effects(page_image, scan_opts, rng)
+
+            raster_page = raster_doc.new_page(
+                width=source_page.rect.width,
+                height=source_page.rect.height,
+            )
+            raster_page.insert_image(raster_page.rect, stream=jpeg_bytes)
+    except Exception:
+        raster_doc.close()
+        raise
+    return raster_doc
+
+
+def render_invoice_pdf(
+    invoice: GeneratedInvoice,
+    output_path: Path,
+    *,
+    scan_opts: ScanOptions | None = None,
+) -> Path:
+    """Render a GeneratedInvoice into a styled A4 PDF using PyMuPDF.
+
+    When `scan_opts` is provided, each page is rasterized with scanned-document
+    effects so the resulting PDF contains only raster images and no text layer.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # A4 dimensions in points (595 x 842)
@@ -320,7 +399,14 @@ def render_invoice_pdf(invoice: GeneratedInvoice, output_path: Path) -> Path:
             page.insert_text((margin, footer_y), "Notes", fontsize=9, fontname="hebo", color=muted)
             page.insert_text((margin, footer_y + 14), invoice.notes, fontsize=9, fontname="helv", color=muted)
 
-        doc.save(output_path)
+        if scan_opts is not None:
+            raster_doc = _rasterize_as_scanned_pdf(doc, scan_opts)
+            try:
+                raster_doc.save(output_path)
+            finally:
+                raster_doc.close()
+        else:
+            doc.save(output_path)
     finally:
         doc.close()
 
@@ -335,11 +421,13 @@ def generate_random_invoice_pdf(
     vendor: str | None = None,
     invoice_date: date | None = None,
     num_items: int | None = None,
+    scan_opts: ScanOptions | None = None,
 ) -> tuple[Path, GeneratedInvoice]:
     """Generate a random invoice and write it to a PDF file.
 
-    If `output_path` is None, writes `invoice_<invoice_number>.pdf` in the current directory.
+    If `output_path` is None, writes `<invoice_number>.pdf` in the current directory.
     If `output_path` is an existing directory (or has no `.pdf` suffix), writes inside that directory.
+    When `scan_opts` is provided, produces a raster-only PDF simulating a scanned invoice.
     """
     invoice = generate_random_invoice_data(
         seed=seed,
@@ -349,6 +437,10 @@ def generate_random_invoice_pdf(
         num_items=num_items,
     )
 
+    effective_scan_opts = scan_opts
+    if effective_scan_opts is not None and effective_scan_opts.seed is None and seed is not None:
+        effective_scan_opts = effective_scan_opts.model_copy(update={"seed": seed})
+
     default_filename = f"{invoice.invoice_number.lower()}.pdf"
     if output_path is None:
         target = Path(default_filename)
@@ -357,5 +449,5 @@ def generate_random_invoice_pdf(
     else:
         target = output_path
 
-    written_path = render_invoice_pdf(invoice, target)
+    written_path = render_invoice_pdf(invoice, target, scan_opts=effective_scan_opts)
     return written_path, invoice

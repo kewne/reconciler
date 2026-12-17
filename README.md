@@ -67,9 +67,10 @@ Prints a table with the extracted transactions (`Txn ID`, `Date`, `Description`,
 ```bash
 generate-invoice --output path/to/invoice.pdf
 generate-invoice --output path/to/invoices_dir/ --count 5 --currency EUR --seed 42
+generate-invoice --output path/to/scanned_invoice.pdf --scanned
 ```
 
-Creates realistic, text-extractable random invoice PDFs (supports `--output`/`-o`, `--count`/`-n`, `--currency`/`-c`, `--seed`, and `--items`).
+Creates realistic random invoice PDFs (supports `--output`/`-o`, `--count`/`-n`, `--currency`/`-c`, `--seed`, `--items`, and `--scanned/--no-scanned` to render pages as raster-only scanned images with no selectable text layer).
 
 ### Options
 - `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)

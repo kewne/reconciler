@@ -14,7 +14,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from reconciler.excel_extractor import extract_bank_transactions
-from reconciler.invoice_generator import GeneratedInvoice, generate_random_invoice_pdf
+from reconciler.invoice_generator import GeneratedInvoice, ScanOptions, generate_random_invoice_pdf
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
@@ -195,6 +195,7 @@ def run_generate_invoices(
     currency: str | None = None,
     seed: int | None = None,
     items: int | None = None,
+    scan_opts: ScanOptions | None = None,
     console: Console | None = None,
 ) -> list[tuple[Path, GeneratedInvoice]]:
     """Generate one or more random invoice PDFs and print a summary table."""
@@ -212,6 +213,7 @@ def run_generate_invoices(
             seed=item_seed,
             currency=currency,
             num_items=items,
+            scan_opts=scan_opts,
         )
         results.append((pdf_path, invoice))
 
@@ -367,6 +369,13 @@ def generate_invoice(
         int | None,
         typer.Option("--items", min=1, help="Number of line items per invoice (random 1-5 if omitted)"),
     ] = None,
+    scanned: Annotated[
+        bool,
+        typer.Option(
+            "--scanned/--no-scanned",
+            help="Render pages as rasterized scanned-style images (no selectable text layer)",
+        ),
+    ] = False,
 ) -> None:
     """Generate one or more random invoice PDF documents."""
     if count > 1 and output is not None and output.suffix.lower() == ".pdf":
@@ -377,6 +386,7 @@ def generate_invoice(
         currency=currency,
         seed=seed,
         items=items,
+        scan_opts=ScanOptions() if scanned else None,
     )
 
 
