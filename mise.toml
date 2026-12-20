@@ -1,0 +1,39 @@
+[tools]
+python = "3.12"
+ollama = "latest"
+"conda:tesseract" = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = true, uv_create_args = ["--seed"] }
+
+[tasks.install]
+description = "Install Python package and dev dependencies into .venv"
+run = 'pip install -e ".[dev]"'
+
+[tasks.ollama]
+description = "Start the local Ollama server (uses Metal on Apple Silicon)"
+run = "ollama serve"
+
+[tasks.pull-model]
+description = "Pull the default bonsai-2 model into Ollama"
+run = '''
+OLLAMA_URL="${OLLAMA_BASE_URL:-http://localhost:11434}"
+if ! curl -sf "$OLLAMA_URL/api/tags" >/dev/null 2>&1; then
+  ollama serve >/dev/null 2>&1 &
+  OLLAMA_PID=$!
+  trap 'kill "$OLLAMA_PID" 2>/dev/null || true' EXIT
+  for _ in $(seq 1 30); do
+    curl -sf "$OLLAMA_URL/api/tags" >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+fi
+ollama pull bonsai-2
+'''
+
+[tasks.setup]
+description = "Install Python dependencies and pull the default Ollama model"
+depends = ["install", "pull-model"]
+
+[tasks.test]
+description = "Run the pytest test suite"
+run = "pytest"

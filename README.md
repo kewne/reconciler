@@ -13,6 +13,20 @@ A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) t
 
 ## Installation
 
+### Local setup with mise (recommended on macOS for Metal)
+
+A [`mise.toml`](mise.toml) configuration is included to install Python 3.12, Ollama (using Metal natively on Apple Silicon), and Tesseract OCR, and to manage the `.venv` virtual environment automatically:
+
+```bash
+mise trust
+mise install
+mise run setup
+```
+
+`mise run setup` installs the Python package in editable mode (`pip install -e ".[dev]"`) and pulls the default `bonsai-2` model. You can also run `mise run ollama` to start the Ollama server manually or `mise run test` to run the test suite.
+
+### Manual installation
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
