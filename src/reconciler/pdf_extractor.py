@@ -7,7 +7,7 @@ import io
 import logging
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -256,22 +256,36 @@ def extract_invoice_from_pdf(
     )
 
 
-def extract_invoices_from_directory(
-    invoices_dir: str | Path,
+def extract_invoices_from_directories(
+    invoices_dirs: Sequence[str | Path],
     llm: BaseChatModel | None = None,
     on_file: Callable[[Path, int, int], None] | None = None,
 ) -> tuple[list[InvoiceDocument], list[str]]:
-    """Scan a directory for PDF invoices and extract metadata from each."""
-    directory = Path(invoices_dir)
-    if not directory.exists() or not directory.is_dir():
-        raise FileNotFoundError(f"Invoices directory not found: {directory}")
+    """Scan one or more directories for PDF invoices and extract metadata from each."""
+    if not invoices_dirs:
+        raise ValueError("At least one invoices directory must be provided.")
 
-    pdf_files = sorted(
-        [p for p in directory.rglob("*") if p.is_file() and p.suffix.lower() == ".pdf"],
-        key=lambda p: p.name.lower(),
-    )
+    directories = [Path(d) for d in invoices_dirs]
+    for directory in directories:
+        if not directory.exists() or not directory.is_dir():
+            raise FileNotFoundError(f"Invoices directory not found: {directory}")
+
+    seen_paths: set[Path] = set()
+    pdf_files: list[Path] = []
+    for directory in directories:
+        for p in directory.rglob("*"):
+            if p.is_file() and p.suffix.lower() == ".pdf":
+                resolved = p.resolve()
+                if resolved not in seen_paths:
+                    seen_paths.add(resolved)
+                    pdf_files.append(p)
+
+    pdf_files.sort(key=lambda p: (p.name.lower(), str(p.resolve()).lower()))
     if not pdf_files:
-        return [], [f"No PDF files found in directory: {directory}"]
+        if len(directories) == 1:
+            return [], [f"No PDF files found in directory: {directories[0]}"]
+        dir_list = ", ".join(str(d) for d in directories)
+        return [], [f"No PDF files found in directories: {dir_list}"]
 
     invoices: list[InvoiceDocument] = []
     all_warnings: list[str] = []
@@ -284,3 +298,12 @@ def extract_invoices_from_directory(
         all_warnings.extend(warnings)
 
     return invoices, all_warnings
+
+
+def extract_invoices_from_directory(
+    invoices_dir: str | Path,
+    llm: BaseChatModel | None = None,
+    on_file: Callable[[Path, int, int], None] | None = None,
+) -> tuple[list[InvoiceDocument], list[str]]:
+    """Scan a directory for PDF invoices and extract metadata from each."""
+    return extract_invoices_from_directories([invoices_dir], llm=llm, on_file=on_file)

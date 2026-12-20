@@ -1,6 +1,6 @@
 # Bank Statement & Invoice Reconciler
 
-A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) that reconciles an Excel bank statement against a directory of PDF invoice documents.
+A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) that reconciles an Excel bank statement against one or more directories of PDF invoice documents.
 
 ## Features
 - **Excel Bank Statement Extraction**: Reads `.xlsx` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
@@ -44,6 +44,7 @@ ollama pull bonsai-2
 
 ```bash
 reconcile path/to/bank_statement.xlsx path/to/invoices_dir/
+reconcile path/to/bank_statement.xlsx path/to/invoices_q1/ path/to/invoices_q2/
 ```
 
 ### Extract data from a single invoice

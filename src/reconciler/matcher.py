@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
 import itertools
 import json
@@ -342,7 +343,7 @@ def reconcile(
     transactions: list[BankTransaction],
     invoices: list[InvoiceDocument],
     bank_statement_path: str,
-    invoices_dir: str,
+    invoices_dir: str | Sequence[str],
     model_name: str,
     llm: BaseChatModel | None = None,
     amount_tolerance: float = 0.01,
@@ -648,9 +649,12 @@ def reconcile(
                 f"without exchange rate)."
             )
 
+    normalized_dirs = [invoices_dir] if isinstance(invoices_dir, str) else [str(d) for d in invoices_dir]
+
     return ReconciliationReport(
         bank_statement_path=bank_statement_path,
-        invoices_dir=invoices_dir,
+        invoices_dir=", ".join(normalized_dirs),
+        invoices_dirs=normalized_dirs,
         model_name=model_name,
         transactions=transactions,
         invoices=invoices,

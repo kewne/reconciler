@@ -20,8 +20,13 @@ from reconciler.cli import app, extract_invoice_app, extract_statement_app
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.matcher import generate_candidates_for_invoice, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
-from reconciler.pdf_extractor import extract_invoices_from_directory
-from reconciler.reporter import build_transactions_table, render_markdown_report, write_markdown_report
+from reconciler.pdf_extractor import extract_invoices_from_directories, extract_invoices_from_directory
+from reconciler.reporter import (
+    build_transactions_table,
+    print_console_report,
+    render_markdown_report,
+    write_markdown_report,
+)
 
 
 class FakeToolCallingLLM(BaseChatModel):
@@ -1383,6 +1388,170 @@ def test_batched_llm_adjudication_for_many_invoices() -> None:
     assert fake_llm._idx == 2
     assert len(report.matches) == 6
     assert report.unmatched_invoices == []
+
+
+def test_extract_invoices_from_multiple_directories_dedup_and_empty(tmp_path: Path) -> None:
+    dir_a = tmp_path / "dir_a"
+    sub_a = dir_a / "nested"
+    dir_b = tmp_path / "dir_b"
+    empty_dir = tmp_path / "empty_dir"
+    sub_a.mkdir(parents=True)
+    dir_b.mkdir()
+    empty_dir.mkdir()
+
+    _make_text_pdf(
+        dir_a / "acme.pdf",
+        ["Acme Cloud Inc.", "Invoice Number: INV-101", "Invoice Date: 2026-01-05", "Total Amount: $100.00"],
+    )
+    _make_text_pdf(
+        sub_a / "nested_inv.pdf",
+        ["Nested Vendor", "Invoice Number: INV-102", "Invoice Date: 2026-01-06", "Total Amount: $200.00"],
+    )
+    _make_text_pdf(
+        dir_b / "beta.pdf",
+        ["Beta Supplies", "Invoice Number: INV-103", "Invoice Date: 2026-01-07", "Total Amount: $300.00"],
+    )
+
+    # Deduplicates repeated and nested directories; empty directory emits no warning when others have PDFs
+    invoices, warnings = extract_invoices_from_directories([dir_a, sub_a, dir_a, dir_b, empty_dir], llm=None)
+    assert warnings == []
+    assert [inv.invoice_id for inv in invoices] == ["INV-001", "INV-002", "INV-003"]
+    assert {inv.filename for inv in invoices} == {"acme.pdf", "nested_inv.pdf", "beta.pdf"}
+
+    # All-empty directories emit a single warning
+    empty_dir_2 = tmp_path / "empty_dir_2"
+    empty_dir_2.mkdir()
+    empty_invs, empty_warnings = extract_invoices_from_directories([empty_dir, empty_dir_2], llm=None)
+    assert empty_invs == []
+    assert len(empty_warnings) == 1
+    assert "No PDF files found in directories" in empty_warnings[0]
+
+    with pytest.raises(FileNotFoundError):
+        extract_invoices_from_directories([dir_a, tmp_path / "does_not_exist"], llm=None)
+
+    with pytest.raises(ValueError):
+        extract_invoices_from_directories([], llm=None)
+
+
+def test_report_multiple_directories_and_filename_collision_disambiguation() -> None:
+    from rich.console import Console
+
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 2, 10),
+            description="ACME PAYMENT",
+            amount=100.00,
+            raw_amount=-100.00,
+            direction="debit",
+            currency="USD",
+        ),
+        BankTransaction(
+            transaction_id="TXN-002",
+            transaction_date=date(2026, 2, 12),
+            description="UNIQUE VENDOR",
+            amount=250.00,
+            raw_amount=-250.00,
+            direction="debit",
+            currency="USD",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-001",
+            filename="invoice.pdf",
+            file_path="/data/q1/invoice.pdf",
+            invoice_number="A-1",
+            vendor="Acme",
+            invoice_date=date(2026, 2, 9),
+            total_amount=100.00,
+            currency="USD",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-002",
+            filename="invoice.pdf",
+            file_path="/data/q2/invoice.pdf",
+            invoice_number="B-1",
+            vendor="Other",
+            invoice_date=date(2026, 2, 15),
+            total_amount=999.00,
+            currency="USD",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-003",
+            filename="unique.pdf",
+            file_path="/data/q2/unique.pdf",
+            invoice_number="U-1",
+            vendor="Unique Vendor",
+            invoice_date=date(2026, 2, 11),
+            total_amount=250.00,
+            currency="USD",
+        ),
+    ]
+
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir=["/data/q1", "/data/q2"],
+        model_name="bonsai-2",
+        llm=None,
+    )
+
+    md = render_markdown_report(report)
+    assert "- **Invoices Directories**: `/data/q1`, `/data/q2`" in md
+    assert "| q1/invoice.pdf |" in md
+    assert "| q2/invoice.pdf |" in md
+    assert "| unique.pdf |" in md
+
+    console = Console(record=True, width=160)
+    print_console_report(report, console=console)
+    console_text = console.export_text()
+    assert "q1/invoice.pdf" in console_text
+    assert "q2/invoice.pdf" in console_text
+    assert "unique.pdf" in console_text
+
+
+def test_cli_reconcile_multiple_invoice_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    excel_path = tmp_path / "statement.xlsx"
+    pd.DataFrame(
+        [
+            {"Date": "2026-03-10", "Description": "Acme Cloud", "Amount": -125.00},
+            {"Date": "2026-03-12", "Description": "Beta Supplies", "Amount": -275.00},
+        ]
+    ).to_excel(excel_path, index=False)
+
+    dir_q1 = tmp_path / "q1"
+    dir_q2 = tmp_path / "q2"
+    dir_q1.mkdir()
+    dir_q2.mkdir()
+    _make_text_pdf(
+        dir_q1 / "invoice.pdf",
+        ["Acme Cloud", "Invoice Number: INV-Q1", "Invoice Date: 2026-03-09", "Total Amount: $125.00"],
+    )
+    _make_text_pdf(
+        dir_q2 / "invoice.pdf",
+        ["Beta Supplies", "Invoice Number: INV-Q2", "Invoice Date: 2026-03-11", "Total Amount: $275.00"],
+    )
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda **kwargs: None)
+    report_path = tmp_path / "report.md"
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [str(excel_path), str(dir_q1), str(dir_q2), "--output", str(report_path), "--no-auto-start-ollama"],
+    )
+    assert result.exit_code == 0, result.output
+    md = report_path.read_text(encoding="utf-8")
+    assert f"- **Invoices Directories**: `{dir_q1}`, `{dir_q2}`" in md
+    assert "q1/invoice.pdf" in md
+    assert "q2/invoice.pdf" in md
+    assert "- **Matched Transactions**: 2" in md
+    assert "- **Unmatched Invoice Documents**: 0" in md
+
 
 
 

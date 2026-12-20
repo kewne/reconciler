@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from reconciler.invoice_generator import GeneratedInvoice, ScanOptions, generate
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
-from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_directory
+from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_directories
 from reconciler.reporter import (
     print_console_report,
     print_invoice_table,
@@ -90,7 +91,7 @@ def _ollama_session(
 
 def run_reconciliation(
     bank_statement: Path,
-    invoices_dir: Path,
+    invoices_dir: Path | Sequence[Path],
     model: str = "bonsai-2",
     base_url: str = "http://localhost:11434",
     output: Path = Path("reconciliation_report.md"),
@@ -103,6 +104,7 @@ def run_reconciliation(
 ) -> Path:
     """Execute the full reconciliation pipeline and write the Markdown report."""
     out = console or Console()
+    invoices_dirs = [invoices_dir] if isinstance(invoices_dir, Path) else list(invoices_dir)
     with _ollama_session(model=model, base_url=base_url, auto_start_ollama=auto_start_ollama, console=out) as (
         llm,
         startup_warnings,
@@ -114,9 +116,10 @@ def run_reconciliation(
             default_currency=default_currency,
         )
 
-        out.print(f"[bold]2/3[/bold] Extracting PDF invoices from [cyan]{invoices_dir}[/cyan]...")
-        invoices, inv_warnings = extract_invoices_from_directory(
-            invoices_dir,
+        dirs_display = ", ".join(f"[cyan]{escape(str(d))}[/cyan]" for d in invoices_dirs)
+        out.print(f"[bold]2/3[/bold] Extracting PDF invoices from {dirs_display}...")
+        invoices, inv_warnings = extract_invoices_from_directories(
+            invoices_dirs,
             llm=llm,
             on_file=lambda pdf_path, idx, total: out.print(
                 f"  ({idx}/{total}) Extracting [cyan]{escape(pdf_path.name)}[/cyan]..."
@@ -128,7 +131,7 @@ def run_reconciliation(
             transactions=transactions,
             invoices=invoices,
             bank_statement_path=str(bank_statement),
-            invoices_dir=str(invoices_dir),
+            invoices_dir=[str(d) for d in invoices_dirs],
             model_name=model,
             llm=llm,
             amount_tolerance=amount_tolerance,
@@ -243,9 +246,15 @@ def main(
         Path,
         typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx)"),
     ],
-    invoices_dir: Annotated[
-        Path,
-        typer.Argument(exists=True, file_okay=False, dir_okay=True, readable=True, help="Directory containing PDF invoice documents"),
+    invoices_dirs: Annotated[
+        list[Path],
+        typer.Argument(
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            readable=True,
+            help="One or more directories containing PDF invoice documents",
+        ),
     ],
     base_url: Annotated[
         str,
@@ -282,7 +291,7 @@ def main(
     """Reconcile a bank statement Excel file with PDF invoice documents."""
     run_reconciliation(
         bank_statement=bank_statement,
-        invoices_dir=invoices_dir,
+        invoices_dir=invoices_dirs,
         base_url=base_url,
         output=output,
         amount_tolerance=amount_tolerance,

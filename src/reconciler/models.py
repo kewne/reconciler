@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class BankTransaction(BaseModel):
@@ -82,7 +82,8 @@ class ReconciliationReport(BaseModel):
     """Complete reconciliation output."""
 
     bank_statement_path: str
-    invoices_dir: str
+    invoices_dir: str = ""
+    invoices_dirs: list[str] = Field(default_factory=list)
     model_name: str
     transactions: list[BankTransaction] = Field(default_factory=list)
     invoices: list[InvoiceDocument] = Field(default_factory=list)
@@ -90,3 +91,11 @@ class ReconciliationReport(BaseModel):
     unmatched_transactions: list[BankTransaction] = Field(default_factory=list)
     unmatched_invoices: list[InvoiceDocument] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_invoices_dirs(self) -> ReconciliationReport:
+        if not self.invoices_dirs and self.invoices_dir:
+            self.invoices_dirs = [self.invoices_dir]
+        elif self.invoices_dirs and not self.invoices_dir:
+            self.invoices_dir = ", ".join(self.invoices_dirs)
+        return self

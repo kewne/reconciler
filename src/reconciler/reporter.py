@@ -119,20 +119,61 @@ def _escape_md(value: object) -> str:
     return text or "—"
 
 
+def _invoice_display_names(invoices: list[InvoiceDocument]) -> dict[str, str]:
+    """Map invoice_id to display filename, adding parent path segments only on filename collisions."""
+    by_name: dict[str, list[InvoiceDocument]] = {}
+    for inv in invoices:
+        by_name.setdefault(inv.filename, []).append(inv)
+
+    display_names: dict[str, str] = {}
+    for filename, group in by_name.items():
+        if len(group) == 1:
+            display_names[group[0].invoice_id] = filename
+            continue
+
+        parts_by_id = {
+            inv.invoice_id: Path(inv.file_path).parts if inv.file_path else (filename,)
+            for inv in group
+        }
+        max_depth = max(len(parts) for parts in parts_by_id.values())
+        resolved: dict[str, str] = {}
+        for depth in range(2, max_depth + 1):
+            candidates = {
+                inv_id: Path(*parts[-depth:]).as_posix() if parts else filename
+                for inv_id, parts in parts_by_id.items()
+            }
+            if len(set(candidates.values())) == len(group):
+                resolved = candidates
+                break
+
+        for inv in group:
+            display_names[inv.invoice_id] = resolved.get(inv.invoice_id, inv.file_path or filename)
+
+    return display_names
+
+
 def render_markdown_report(report: ReconciliationReport) -> str:
     """Render a ReconciliationReport as a structured Markdown document."""
     match_by_txn_id: dict[str, TransactionMatch] = {
         txn.transaction_id: m for m in report.matches for txn in m.transactions
     }
+    display_names = _invoice_display_names(report.invoices)
     matched_txn_count = sum(len(m.transactions) for m in report.matches)
     matched_invoice_count = len(report.matches)
+
+    dirs = report.invoices_dirs or ([report.invoices_dir] if report.invoices_dir else [])
+    if len(dirs) <= 1:
+        dirs_line = f"- **Invoices Directory**: `{dirs[0] if dirs else ''}`"
+    else:
+        formatted_dirs = ", ".join(f"`{d}`" for d in dirs)
+        dirs_line = f"- **Invoices Directories**: {formatted_dirs}"
 
     lines: list[str] = [
         "# Bank Statement & Invoice Reconciliation Report",
         "",
         "## Summary",
         f"- **Bank Statement**: `{report.bank_statement_path}`",
-        f"- **Invoices Directory**: `{report.invoices_dir}`",
+        dirs_line,
         f"- **Ollama Model**: `{report.model_name}`",
         f"- **Total Bank Transactions**: {len(report.transactions)}",
         f"- **Matched Transactions**: {matched_txn_count}",
@@ -150,7 +191,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
     for txn in report.transactions:
         match = match_by_txn_id.get(txn.transaction_id)
         if match:
-            doc_names = match.invoice.filename
+            doc_names = display_names.get(match.invoice.invoice_id, match.invoice.filename)
             inv_nums = match.invoice.invoice_number or "—"
             status = f"Matched ({match.match_type})"
             conf = match.confidence
@@ -206,9 +247,10 @@ def render_markdown_report(report: ReconciliationReport) -> str:
         )
         for inv in report.unmatched_invoices:
             amt_str = _format_amount(inv.total_amount, inv.currency)
+            inv_name = display_names.get(inv.invoice_id, inv.filename)
             lines.append(
                 f"| {_escape_md(inv.invoice_id)} "
-                f"| {_escape_md(inv.filename)} "
+                f"| {_escape_md(inv_name)} "
                 f"| {_escape_md(inv.invoice_number)} "
                 f"| {_escape_md(inv.vendor)} "
                 f"| {_escape_md(inv.invoice_date)} "
@@ -263,11 +305,13 @@ def print_console_report(
     txn_table.add_column("Amount", justify="right", no_wrap=True)
     txn_table.add_column("Matched Document(s)", style="green")
 
+    display_names = _invoice_display_names(report.invoices)
     match_by_txn_id = {txn.transaction_id: m for m in report.matches for txn in m.transactions}
     for txn in report.transactions:
         match = match_by_txn_id.get(txn.transaction_id)
         if match:
-            docs = f"{match.invoice.filename} ({match.invoice.invoice_number or match.invoice.invoice_id})"
+            doc_name = display_names.get(match.invoice.invoice_id, match.invoice.filename)
+            docs = f"{doc_name} ({match.invoice.invoice_number or match.invoice.invoice_id})"
         else:
             docs = "[yellow]UNMATCHED[/yellow]"
         txn_table.add_row(
@@ -304,7 +348,7 @@ def print_console_report(
             amt = _format_amount(inv.total_amount, inv.currency)
             unmatched_inv_table.add_row(
                 inv.invoice_id,
-                inv.filename,
+                display_names.get(inv.invoice_id, inv.filename),
                 inv.vendor or "—",
                 amt,
             )
