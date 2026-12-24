@@ -1553,6 +1553,61 @@ def test_cli_reconcile_multiple_invoice_directories(
     assert "- **Unmatched Invoice Documents**: 0" in md
 
 
+def test_pdf_extraction_prompt_guides_contribution_total(tmp_path: Path) -> None:
+    from reconciler.pdf_extractor import InvoiceExtractionSchema, extract_invoice_from_pdf
+
+    captured_messages: list[list[BaseMessage]] = []
+
+    class CapturingFakeLLM(FakeToolCallingLLM):
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: Any = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            captured_messages.append(messages)
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    pdf_path = tmp_path / "social_security_declaration.pdf"
+    _make_text_pdf(
+        pdf_path,
+        [
+            "Social Security Declaration",
+            "Employer: Example Corp",
+            "Date: 2026-10-01",
+            "Total de Remuneracoes: 3.000,00 EUR",
+            "Total de Contribuicoes: 1.042,50 EUR",
+        ],
+    )
+
+    fake_llm = CapturingFakeLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"invoice_number": null, "vendor": "Social Security", '
+                    '"invoice_date": "2026-10-01", "due_date": null, '
+                    '"total_amount": 1042.50, "currency": "EUR", "notes": "Social security contributions"}'
+                )
+            )
+        ]
+    )
+
+    doc, warnings = extract_invoice_from_pdf(pdf_path, "INV-001", llm=fake_llm)
+    assert warnings == []
+    assert doc.total_amount == 1042.50
+    assert doc.currency == "EUR"
+
+    assert len(captured_messages) == 1
+    system_text = str(captured_messages[0][0].content).lower()
+    assert "contribution" in system_text
+    assert "remuneration" in system_text
+    schema_desc = (InvoiceExtractionSchema.model_fields["total_amount"].description or "").lower()
+    assert "contribution" in schema_desc
+    assert "remuneration" in schema_desc
+
+
+
 
 
 

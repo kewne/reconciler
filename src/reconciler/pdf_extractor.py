@@ -31,7 +31,14 @@ class InvoiceExtractionSchema(BaseModel):
     vendor: str | None = Field(default=None, description="Vendor, supplier, or issuer name")
     invoice_date: str | None = Field(default=None, description="Invoice issue date (YYYY-MM-DD preferred)")
     due_date: str | None = Field(default=None, description="Payment due date (YYYY-MM-DD preferred)")
-    total_amount: float | None = Field(default=None, description="Total invoice amount due")
+    total_amount: float | None = Field(
+        default=None,
+        description=(
+            "Final payable amount due. For social security, payroll, or tax declarations, "
+            "use the payable contribution or tax total rather than the gross remuneration, "
+            "salary, or taxable base total."
+        ),
+    )
     currency: str | None = Field(default=None, description="3-letter currency code (e.g. USD, EUR) if present, else null")
     notes: str | None = Field(default=None, description="Brief summary of line items or payment terms")
 
@@ -210,7 +217,10 @@ def extract_invoice_from_pdf(
         system_prompt = (
             "You are an invoice parsing assistant. Extract the invoice_number, vendor, invoice_date "
             "(YYYY-MM-DD), due_date (YYYY-MM-DD), total_amount (number), currency (3-letter code), and "
-            "brief notes from the invoice text. Return null for any field not present."
+            "brief notes from the document text. For total_amount, always extract the final payable "
+            "amount due; on social security, payroll, or tax declarations, extract the payable "
+            "contribution or tax total rather than the gross remuneration, salary, or taxable base "
+            "total. Return null for any field not present."
         )
         user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{_prepare_invoice_text(text)}"
         try:
