@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -17,6 +18,8 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -155,24 +158,37 @@ def invoke_structured(
         structured_llm = llm.with_structured_output(schema, include_raw=True)
         result = structured_llm.invoke(messages)
         if isinstance(result, schema):
+            logger.debug("invoke_structured(%s): succeeded via with_structured_output.", schema.__name__)
             return result
         if isinstance(result, dict):
             if "parsed" in result or "raw" in result:
                 parsed = result.get("parsed")
                 if isinstance(parsed, schema):
+                    logger.debug("invoke_structured(%s): succeeded via with_structured_output.", schema.__name__)
                     return parsed
                 if isinstance(parsed, dict):
+                    logger.debug("invoke_structured(%s): succeeded via with_structured_output.", schema.__name__)
                     return schema.model_validate(parsed)
                 raw = result.get("raw")
                 if raw is not None:
                     raw_content = raw.content if hasattr(raw, "content") else raw
                     content_str = raw_content if isinstance(raw_content, str) else str(raw_content)
                     if content_str.strip():
+                        logger.debug(
+                            "invoke_structured(%s): parsed JSON from raw response of with_structured_output.",
+                            schema.__name__,
+                        )
                         return schema.model_validate(extract_json_from_text(content_str))
             else:
+                logger.debug("invoke_structured(%s): succeeded via with_structured_output.", schema.__name__)
                 return schema.model_validate(result)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "invoke_structured(%s): with_structured_output unavailable/failed (%s: %s); falling back to prompted JSON.",
+            schema.__name__,
+            type(exc).__name__,
+            exc,
+        )
 
     json_schema_hint = json.dumps(schema.model_json_schema(), indent=2)
     fallback_messages = [
@@ -189,6 +205,7 @@ def invoke_structured(
     response = llm.invoke(fallback_messages)
     content = response.content if isinstance(response.content, str) else str(response.content)
     data = extract_json_from_text(content)
+    logger.debug("invoke_structured(%s): succeeded via prompted JSON fallback.", schema.__name__)
     return schema.model_validate(data)
 
 

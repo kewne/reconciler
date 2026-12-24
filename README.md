@@ -65,9 +65,10 @@ reconcile path/to/bank_statement.xlsx path/to/invoices_q1/ path/to/invoices_q2/
 
 ```bash
 extract-invoice path/to/invoice.pdf
+extract-invoice path/to/invoice.pdf --debug
 ```
 
-Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--base-url` and `--auto-start-ollama/--no-auto-start-ollama`).
+Prints a table with the extracted `Description`, `Amount`, and `Date` using the same extraction pipeline as `reconcile` (supports `--base-url`, `--auto-start-ollama/--no-auto-start-ollama`, and `--debug` to log the path taken through the extraction algorithm).
 
 ### Extract transactions from a bank statement
 

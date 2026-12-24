@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import contextmanager
+import logging
 import os
 from pathlib import Path
 from typing import Annotated, Iterator
@@ -145,11 +146,49 @@ def run_reconciliation(
         return written_path
 
 
+class _RichDebugHandler(logging.Handler):
+    """Forward debug log records to a Rich Console."""
+
+    def __init__(self, console: Console) -> None:
+        super().__init__(level=logging.DEBUG)
+        self._console = console
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._console.print(
+            f"[dim]\\[debug][/dim] {escape(record.getMessage())}",
+            soft_wrap=True,
+        )
+
+
+@contextmanager
+def _extraction_debug_logging(enabled: bool, console: Console) -> Iterator[None]:
+    """Temporarily stream DEBUG logs from invoice extraction modules to `console`."""
+    if not enabled:
+        yield
+        return
+
+    logger_names = ("reconciler.pdf_extractor", "reconciler.llm")
+    handler = _RichDebugHandler(console)
+    previous_levels: list[tuple[logging.Logger, int]] = []
+    for name in logger_names:
+        log = logging.getLogger(name)
+        previous_levels.append((log, log.level))
+        log.setLevel(logging.DEBUG)
+        log.addHandler(handler)
+    try:
+        yield
+    finally:
+        for log, prev_level in previous_levels:
+            log.removeHandler(handler)
+            log.setLevel(prev_level)
+
+
 def run_extract_invoice(
     invoice_file: Path,
     model: str = "bonsai-2",
     base_url: str = "http://localhost:11434",
     auto_start_ollama: bool = True,
+    debug: bool = False,
     console: Console | None = None,
 ) -> InvoiceDocument:
     """Extract data from a single PDF invoice and print it as a table."""
@@ -159,7 +198,8 @@ def run_extract_invoice(
         _,
     ):
         out.print(f"Extracting PDF invoice [cyan]{escape(invoice_file.name)}[/cyan]...")
-        invoice, warnings = extract_invoice_from_pdf(invoice_file, invoice_id="INV-001", llm=llm)
+        with _extraction_debug_logging(enabled=debug, console=out):
+            invoice, warnings = extract_invoice_from_pdf(invoice_file, invoice_id="INV-001", llm=llm)
         print_invoice_table(invoice, warnings=warnings, console=out)
         return invoice
 
@@ -316,12 +356,17 @@ def extract_invoice(
         bool,
         typer.Option("--auto-start-ollama/--no-auto-start-ollama", help="Auto-start 'ollama serve' if local Ollama is not running"),
     ] = True,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Log the path taken through the invoice extraction algorithm"),
+    ] = False,
 ) -> None:
     """Extract description, amount, and date from a PDF invoice and print a table."""
     run_extract_invoice(
         invoice_file=invoice_file,
         base_url=base_url,
         auto_start_ollama=auto_start_ollama,
+        debug=debug,
     )
 
 

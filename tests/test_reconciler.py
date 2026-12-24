@@ -1607,6 +1607,86 @@ def test_pdf_extraction_prompt_guides_contribution_total(tmp_path: Path) -> None
     assert "remuneration" in schema_desc
 
 
+def test_extract_invoice_cli_debug_flag_text_and_heuristic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "fatura_debug.pdf"
+    _make_text_pdf(
+        pdf_path,
+        [
+            "AMBI PARQUE LDA",
+            "Fatura-Recibo Nº: FR AMBI2026/30123",
+            "Data de Emissão: 2026-10-21",
+            "Total a Pagar: 1.250,50 EUR",
+        ],
+    )
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+
+    runner = CliRunner()
+    normal_result = runner.invoke(extract_invoice_app, [str(pdf_path)])
+    assert normal_result.exit_code == 0, normal_result.output
+    assert "[debug]" not in normal_result.output
+
+    debug_result = runner.invoke(extract_invoice_app, [str(pdf_path), "--debug"])
+    assert debug_result.exit_code == 0, debug_result.output
+    assert "[debug]" in debug_result.output
+    assert "selected method='text'" in debug_result.output
+    assert "Heuristic regex parse:" in debug_result.output
+    assert "No LLM configured; using heuristic regex results." in debug_result.output
+    assert "Extraction complete: method=text" in debug_result.output
+
+
+def test_extract_invoice_cli_debug_flag_scanned_vision_and_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    pdf_path = tmp_path / "scanned_debug.pdf"
+    _make_image_only_pdf(
+        pdf_path,
+        "Gamma Logistics\nInvoice # INV-2002\nInvoice Date: 2026-01-08\nTotal Due: $300.00",
+    )
+
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content="Gamma Logistics\nInvoice Number: INV-2002\nInvoice Date: 2026-01-08\nTotal Amount: $300.00"
+            ),
+            AIMessage(
+                content=(
+                    '{"invoice_number": "INV-2002", "vendor": "Gamma Logistics", '
+                    '"invoice_date": "2026-01-08", "due_date": null, "total_amount": 300.0, '
+                    '"currency": "USD", "notes": "Freight"}'
+                )
+            ),
+        ]
+    )
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: fake_llm)
+    monkeypatch.setattr("reconciler.cli.ensure_ollama_running", lambda **kwargs: (True, None, None))
+    monkeypatch.setattr("reconciler.pdf_extractor.shutil.which", lambda _: None)
+
+    pdf_logger = logging.getLogger("reconciler.pdf_extractor")
+    llm_logger = logging.getLogger("reconciler.llm")
+    before_pdf_handlers = len(pdf_logger.handlers)
+    before_llm_handlers = len(llm_logger.handlers)
+
+    runner = CliRunner()
+    result = runner.invoke(extract_invoice_app, [str(pdf_path), "--debug"])
+
+    assert result.exit_code == 0, result.output
+    assert "treating as scanned PDF" in result.output
+    assert "Rendered 1 page(s) to PNG" in result.output
+    assert "Tesseract binary not found" in result.output
+    assert "Attempting vision LLM fallback" in result.output
+    assert "selected method='vision'" in result.output
+    assert "Invoking LLM structured extraction" in result.output
+    assert "falling back to prompted JSON" in result.output
+    assert "Merged LLM and heuristic results:" in result.output
+    assert "Extraction complete: method=vision" in result.output
+    assert len(pdf_logger.handlers) == before_pdf_handlers
+    assert len(llm_logger.handlers) == before_llm_handlers
+
+
 
 
 

@@ -175,30 +175,71 @@ def extract_invoice_from_pdf(
     method: Literal["text", "ocr", "vision", "failed"] = "text"
 
     text = _extract_text_pymupdf(pdf_path)
-    if len(re.sub(r"\s+", "", text)) < 30:
+    non_ws_len = len(re.sub(r"\s+", "", text))
+    if non_ws_len < 30:
+        logger.debug(
+            "PyMuPDF text extraction yielded %d non-whitespace chars (< 30); treating as scanned PDF.",
+            non_ws_len,
+        )
         png_pages = _render_pdf_pages_to_png_bytes(pdf_path)
+        logger.debug("Rendered %d page(s) to PNG at 200 DPI for image extraction.", len(png_pages))
         if shutil.which("tesseract") is not None:
+            logger.debug("Tesseract binary found; running OCR on %d page(s).", len(png_pages))
             try:
                 ocr_text = _ocr_images(png_pages)
-                if len(re.sub(r"\s+", "", ocr_text)) >= 15:
+                ocr_non_ws_len = len(re.sub(r"\s+", "", ocr_text))
+                if ocr_non_ws_len >= 15:
                     text = ocr_text
                     method = "ocr"
+                    logger.debug(
+                        "Tesseract OCR succeeded with %d non-whitespace chars (>= 15); selected method='ocr'.",
+                        ocr_non_ws_len,
+                    )
+                else:
+                    logger.debug(
+                        "Tesseract OCR yielded %d non-whitespace chars (< 15); insufficient text.",
+                        ocr_non_ws_len,
+                    )
             except Exception as exc:
+                logger.debug("Tesseract OCR failed (%s: %s).", type(exc).__name__, exc)
                 warnings.append(f"{pdf_path.name}: Tesseract OCR failed ({exc}).")
         else:
+            logger.debug("Tesseract binary not found on PATH; skipping OCR.")
             warnings.append(f"{pdf_path.name}: Scanned PDF detected and 'tesseract' binary not found; trying vision fallback.")
 
-        if method == "text" and len(re.sub(r"\s+", "", text)) < 30 and llm is not None:
-            try:
-                vision_text = _vision_extract_text(llm, png_pages)
-                if vision_text.strip():
-                    text = vision_text
-                    method = "vision"
-            except Exception as exc:
-                warnings.append(f"{pdf_path.name}: Vision fallback failed ({exc}).")
+        if method == "text" and len(re.sub(r"\s+", "", text)) < 30:
+            if llm is not None:
+                logger.debug("Attempting vision LLM fallback on %d rendered page(s).", len(png_pages))
+                try:
+                    vision_text = _vision_extract_text(llm, png_pages)
+                    if vision_text.strip():
+                        text = vision_text
+                        method = "vision"
+                        logger.debug(
+                            "Vision LLM fallback succeeded with %d non-whitespace chars; selected method='vision'.",
+                            len(re.sub(r"\s+", "", vision_text)),
+                        )
+                    else:
+                        logger.debug("Vision LLM fallback returned empty text.")
+                except Exception as exc:
+                    logger.debug("Vision LLM fallback failed (%s: %s).", type(exc).__name__, exc)
+                    warnings.append(f"{pdf_path.name}: Vision fallback failed ({exc}).")
+            else:
+                logger.debug("Skipping vision LLM fallback because no LLM is configured.")
+        else:
+            logger.debug(
+                "Skipping vision LLM fallback because method='%s' already extracted sufficient text.",
+                method,
+            )
+    else:
+        logger.debug(
+            "PyMuPDF text extraction yielded %d non-whitespace chars (>= 30); selected method='text'.",
+            non_ws_len,
+        )
 
     if not text.strip():
         method = "failed"
+        logger.debug("No text could be extracted from %s; returning method='failed'.", pdf_path.name)
         warnings.append(f"{pdf_path.name}: No text could be extracted.")
         return (
             InvoiceDocument(
@@ -212,6 +253,14 @@ def extract_invoice_from_pdf(
         )
 
     heuristic = _heuristic_invoice_parse(text)
+    logger.debug(
+        "Heuristic regex parse: invoice_number=%r, vendor=%r, invoice_date=%r, total_amount=%r, currency=%r",
+        heuristic.invoice_number,
+        heuristic.vendor,
+        heuristic.invoice_date,
+        heuristic.total_amount,
+        heuristic.currency,
+    )
     parsed = heuristic
     if llm is not None:
         system_prompt = (
@@ -222,9 +271,24 @@ def extract_invoice_from_pdf(
             "contribution or tax total rather than the gross remuneration, salary, or taxable base "
             "total. Return null for any field not present."
         )
-        user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{_prepare_invoice_text(text)}"
+        prepared_text = _prepare_invoice_text(text)
+        logger.debug(
+            "Invoking LLM structured extraction (prepared_chars=%d, truncated=%s).",
+            len(prepared_text),
+            "\n...\n" in prepared_text,
+        )
+        user_prompt = f"Filename: {pdf_path.name}\n\nInvoice text:\n{prepared_text}"
         try:
             llm_parsed = invoke_structured(llm, InvoiceExtractionSchema, system_prompt, user_prompt)
+            logger.debug(
+                "LLM structured parse: invoice_number=%r, vendor=%r, invoice_date=%r, due_date=%r, total_amount=%r, currency=%r",
+                llm_parsed.invoice_number,
+                llm_parsed.vendor,
+                llm_parsed.invoice_date,
+                llm_parsed.due_date,
+                llm_parsed.total_amount,
+                llm_parsed.currency,
+            )
             llm_ccy = llm_parsed.currency.strip().upper() if llm_parsed.currency and llm_parsed.currency.strip() else None
             # If the LLM returned USD when the PDF text has explicit EUR markers and no USD markers, prefer EUR.
             if (
@@ -234,6 +298,9 @@ def extract_invoice_from_pdf(
                 and not re.search(r"\bUSD\b", text, re.IGNORECASE)
             ):
                 resolved_ccy: str | None = "EUR"
+                logger.debug(
+                    "Overrode LLM currency 'USD' with heuristic 'EUR' (EUR markers present, no USD markers)."
+                )
             else:
                 resolved_ccy = llm_ccy or heuristic.currency
             parsed = InvoiceExtractionSchema(
@@ -245,8 +312,39 @@ def extract_invoice_from_pdf(
                 currency=resolved_ccy,
                 notes=llm_parsed.notes,
             )
+            amount_source = (
+                "llm"
+                if llm_parsed.total_amount is not None
+                else ("heuristic" if heuristic.total_amount is not None else "none")
+            )
+            logger.debug(
+                "Merged LLM and heuristic results: total_amount=%r (source=%s), currency=%r, invoice_number=%r",
+                parsed.total_amount,
+                amount_source,
+                parsed.currency,
+                parsed.invoice_number,
+            )
         except Exception as exc:
+            logger.debug(
+                "LLM structured extraction failed (%s: %s); falling back to heuristic regex results.",
+                type(exc).__name__,
+                exc,
+            )
             warnings.append(f"{pdf_path.name}: LLM structured extraction fell back to regex ({exc}).")
+    else:
+        logger.debug("No LLM configured; using heuristic regex results.")
+
+    final_date = parse_flexible_date(parsed.invoice_date)
+    final_due_date = parse_flexible_date(parsed.due_date)
+    final_amount = round(parsed.total_amount, 2) if parsed.total_amount is not None else None
+    final_currency = parsed.currency.upper() if parsed.currency else None
+    logger.debug(
+        "Extraction complete: method=%s, total_amount=%r, currency=%r, invoice_date=%s",
+        method,
+        final_amount,
+        final_currency,
+        final_date,
+    )
 
     return (
         InvoiceDocument(
@@ -255,10 +353,10 @@ def extract_invoice_from_pdf(
             file_path=str(pdf_path.resolve()),
             invoice_number=parsed.invoice_number,
             vendor=parsed.vendor,
-            invoice_date=parse_flexible_date(parsed.invoice_date),
-            due_date=parse_flexible_date(parsed.due_date),
-            total_amount=round(parsed.total_amount, 2) if parsed.total_amount is not None else None,
-            currency=parsed.currency.upper() if parsed.currency else None,
+            invoice_date=final_date,
+            due_date=final_due_date,
+            total_amount=final_amount,
+            currency=final_currency,
             extraction_method=method,
             notes=parsed.notes,
         ),
