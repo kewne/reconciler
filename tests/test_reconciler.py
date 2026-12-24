@@ -20,7 +20,11 @@ from reconciler.cli import app, extract_invoice_app, extract_statement_app
 from reconciler.excel_extractor import extract_bank_transactions
 from reconciler.matcher import generate_candidates_for_invoice, reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
-from reconciler.pdf_extractor import extract_invoices_from_directories, extract_invoices_from_directory
+from reconciler.pdf_extractor import (
+    extract_invoices_from_directories,
+    extract_invoices_from_directory,
+    extract_invoices_from_paths,
+)
 from reconciler.reporter import (
     build_transactions_table,
     print_console_report,
@@ -1556,6 +1560,103 @@ def test_cli_reconcile_multiple_invoice_directories(
     assert "q2/invoice.pdf" in md
     assert "- **Matched Transactions**: 2" in md
     assert "- **Unmatched Invoice Documents**: 0" in md
+
+
+def test_extract_invoices_from_paths_files_directories_and_dedup(tmp_path: Path) -> None:
+    inv_dir = tmp_path / "dir_a"
+    inv_dir.mkdir()
+    dir_pdf = inv_dir / "from_dir.pdf"
+    ignored_in_dir = inv_dir / "notes.txt"
+    ignored_in_dir.write_text("not a pdf", encoding="utf-8")
+
+    standalone_pdf = tmp_path / "standalone.pdf"
+    no_ext_pdf = tmp_path / "receipt_without_extension"
+
+    _make_text_pdf(
+        dir_pdf,
+        ["Dir Vendor", "Invoice Number: INV-201", "Invoice Date: 2026-04-01", "Total Amount: $110.00"],
+    )
+    _make_text_pdf(
+        standalone_pdf,
+        ["Standalone Vendor", "Invoice Number: INV-202", "Invoice Date: 2026-04-02", "Total Amount: $220.00"],
+    )
+    _make_text_pdf(
+        no_ext_pdf,
+        ["NoExt Vendor", "Invoice Number: INV-203", "Invoice Date: 2026-04-03", "Total Amount: $330.00"],
+    )
+
+    # Mix regular files (including duplicate and one already inside inv_dir) with a directory
+    invoices, warnings = extract_invoices_from_paths(
+        [standalone_pdf, dir_pdf, standalone_pdf, no_ext_pdf, inv_dir],
+        llm=None,
+    )
+    assert warnings == []
+    assert [inv.invoice_id for inv in invoices] == ["INV-001", "INV-002", "INV-003"]
+    assert {inv.filename for inv in invoices} == {
+        "from_dir.pdf",
+        "standalone.pdf",
+        "receipt_without_extension",
+    }
+
+    with pytest.raises(FileNotFoundError):
+        extract_invoices_from_paths([standalone_pdf, tmp_path / "missing.pdf"], llm=None)
+
+    with pytest.raises(ValueError):
+        extract_invoices_from_paths([], llm=None)
+
+
+def test_cli_reconcile_regular_files_and_mixed_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    excel_path = tmp_path / "statement.xlsx"
+    pd.DataFrame(
+        [
+            {"Date": "2026-03-10", "Description": "Acme Cloud", "Amount": -125.00},
+            {"Date": "2026-03-12", "Description": "Beta Supplies", "Amount": -275.00},
+        ]
+    ).to_excel(excel_path, index=False)
+
+    file_one = tmp_path / "acme.pdf"
+    dir_two = tmp_path / "q2"
+    dir_two.mkdir()
+    file_two = dir_two / "beta.pdf"
+    _make_text_pdf(
+        file_one,
+        ["Acme Cloud", "Invoice Number: INV-F1", "Invoice Date: 2026-03-09", "Total Amount: $125.00"],
+    )
+    _make_text_pdf(
+        file_two,
+        ["Beta Supplies", "Invoice Number: INV-F2", "Invoice Date: 2026-03-11", "Total Amount: $275.00"],
+    )
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda **kwargs: None)
+    runner = CliRunner()
+
+    # Regular files only
+    files_report = tmp_path / "files_report.md"
+    result_files = runner.invoke(
+        app,
+        [str(excel_path), str(file_one), str(file_two), "--output", str(files_report), "--no-auto-start-ollama"],
+    )
+    assert result_files.exit_code == 0, result_files.output
+    md_files = files_report.read_text(encoding="utf-8")
+    assert "acme.pdf" in md_files
+    assert "beta.pdf" in md_files
+    assert "- **Matched Transactions**: 2" in md_files
+    assert "- **Unmatched Invoice Documents**: 0" in md_files
+
+    # Mixed regular file and directory
+    mixed_report = tmp_path / "mixed_report.md"
+    result_mixed = runner.invoke(
+        app,
+        [str(excel_path), str(file_one), str(dir_two), "--output", str(mixed_report), "--no-auto-start-ollama"],
+    )
+    assert result_mixed.exit_code == 0, result_mixed.output
+    md_mixed = mixed_report.read_text(encoding="utf-8")
+    assert "acme.pdf" in md_mixed
+    assert "beta.pdf" in md_mixed
+    assert "- **Matched Transactions**: 2" in md_mixed
+    assert "- **Unmatched Invoice Documents**: 0" in md_mixed
 
 
 def test_pdf_extraction_prompt_guides_contribution_total(tmp_path: Path) -> None:

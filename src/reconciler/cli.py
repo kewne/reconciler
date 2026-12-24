@@ -20,7 +20,7 @@ from reconciler.invoice_generator import GeneratedInvoice, ScanOptions, generate
 from reconciler.llm import create_ollama_llm, ensure_ollama_running
 from reconciler.matcher import reconcile
 from reconciler.models import BankTransaction, InvoiceDocument
-from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_directories
+from reconciler.pdf_extractor import extract_invoice_from_pdf, extract_invoices_from_paths
 from reconciler.reporter import (
     print_console_report,
     print_invoice_table,
@@ -119,7 +119,7 @@ def run_reconciliation(
 
         dirs_display = ", ".join(f"[cyan]{escape(str(d))}[/cyan]" for d in invoices_dirs)
         out.print(f"[bold]2/3[/bold] Extracting PDF invoices from {dirs_display}...")
-        invoices, inv_warnings = extract_invoices_from_directories(
+        invoices, inv_warnings = extract_invoices_from_paths(
             invoices_dirs,
             llm=llm,
             on_file=lambda pdf_path, idx, total: out.print(
@@ -286,14 +286,14 @@ def main(
         Path,
         typer.Argument(exists=True, file_okay=True, dir_okay=False, readable=True, help="Path to the Excel bank statement (.xlsx)"),
     ],
-    invoices_dirs: Annotated[
+    invoices_paths: Annotated[
         list[Path],
         typer.Argument(
             exists=True,
-            file_okay=False,
+            file_okay=True,
             dir_okay=True,
             readable=True,
-            help="One or more directories containing PDF invoice documents",
+            help="One or more PDF invoice files or directories containing PDF invoice documents",
         ),
     ],
     base_url: Annotated[
@@ -331,7 +331,7 @@ def main(
     """Reconcile a bank statement Excel file with PDF invoice documents."""
     run_reconciliation(
         bank_statement=bank_statement,
-        invoices_dir=invoices_dirs,
+        invoices_dir=invoices_paths,
         base_url=base_url,
         output=output,
         amount_tolerance=amount_tolerance,

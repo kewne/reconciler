@@ -365,6 +365,56 @@ def extract_invoice_from_pdf(
     return doc, warnings
 
 
+def extract_invoices_from_paths(
+    invoice_paths: Sequence[str | Path],
+    llm: BaseChatModel | None = None,
+    on_file: Callable[[Path, int, int], None] | None = None,
+) -> tuple[list[InvoiceDocument], list[str]]:
+    """Extract metadata from explicit invoice files and/or directories containing PDF invoices."""
+    if not invoice_paths:
+        raise ValueError("At least one invoice file or directory must be provided.")
+
+    paths = [Path(p) for p in invoice_paths]
+    for path in paths:
+        if not path.exists() or (not path.is_file() and not path.is_dir()):
+            raise FileNotFoundError(f"Invoice path not found: {path}")
+
+    seen_paths: set[Path] = set()
+    pdf_files: list[Path] = []
+    for path in paths:
+        if path.is_file():
+            resolved = path.resolve()
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                pdf_files.append(path)
+        else:
+            for p in path.rglob("*"):
+                if p.is_file() and p.suffix.lower() == ".pdf":
+                    resolved = p.resolve()
+                    if resolved not in seen_paths:
+                        seen_paths.add(resolved)
+                        pdf_files.append(p)
+
+    pdf_files.sort(key=lambda p: (p.name.lower(), str(p.resolve()).lower()))
+    if not pdf_files:
+        if len(paths) == 1:
+            return [], [f"No PDF files found in directory: {paths[0]}"]
+        dir_list = ", ".join(str(p) for p in paths)
+        return [], [f"No PDF files found in directories: {dir_list}"]
+
+    invoices: list[InvoiceDocument] = []
+    all_warnings: list[str] = []
+    total = len(pdf_files)
+    for idx, pdf_path in enumerate(pdf_files, start=1):
+        if on_file is not None:
+            on_file(pdf_path, idx, total)
+        doc, warnings = extract_invoice_from_pdf(pdf_path, f"INV-{idx:03d}", llm=llm)
+        invoices.append(doc)
+        all_warnings.extend(warnings)
+
+    return invoices, all_warnings
+
+
 def extract_invoices_from_directories(
     invoices_dirs: Sequence[str | Path],
     llm: BaseChatModel | None = None,
@@ -379,34 +429,7 @@ def extract_invoices_from_directories(
         if not directory.exists() or not directory.is_dir():
             raise FileNotFoundError(f"Invoices directory not found: {directory}")
 
-    seen_paths: set[Path] = set()
-    pdf_files: list[Path] = []
-    for directory in directories:
-        for p in directory.rglob("*"):
-            if p.is_file() and p.suffix.lower() == ".pdf":
-                resolved = p.resolve()
-                if resolved not in seen_paths:
-                    seen_paths.add(resolved)
-                    pdf_files.append(p)
-
-    pdf_files.sort(key=lambda p: (p.name.lower(), str(p.resolve()).lower()))
-    if not pdf_files:
-        if len(directories) == 1:
-            return [], [f"No PDF files found in directory: {directories[0]}"]
-        dir_list = ", ".join(str(d) for d in directories)
-        return [], [f"No PDF files found in directories: {dir_list}"]
-
-    invoices: list[InvoiceDocument] = []
-    all_warnings: list[str] = []
-    total = len(pdf_files)
-    for idx, pdf_path in enumerate(pdf_files, start=1):
-        if on_file is not None:
-            on_file(pdf_path, idx, total)
-        doc, warnings = extract_invoice_from_pdf(pdf_path, f"INV-{idx:03d}", llm=llm)
-        invoices.append(doc)
-        all_warnings.extend(warnings)
-
-    return invoices, all_warnings
+    return extract_invoices_from_paths(directories, llm=llm, on_file=on_file)
 
 
 def extract_invoices_from_directory(
