@@ -368,6 +368,8 @@ def reconcile(
     ) -> str:
         if invoice_id not in inv_by_id:
             return f"Error: Unknown invoice_id '{invoice_id}'."
+        if inv_by_id[invoice_id].unreadable:
+            return f"Error: Invoice '{invoice_id}' is marked unreadable and cannot be matched."
         if invoice_id in matched_inv_ids:
             return f"Error: Invoice '{invoice_id}' is already matched."
         if not transaction_ids:
@@ -400,10 +402,12 @@ def reconcile(
         matched_txn_ids.update(transaction_ids)
         return f"Recorded {match_type} match: {transaction_ids} -> {invoice_id} ({conf})."
 
+    readable_invoices = [i for i in invoices if not i.unreadable]
+
     # Batched LLM adjudication over precomputed candidate matches
-    if transactions and invoices:
+    if transactions and readable_invoices:
         candidate_bundle: list[dict[str, object]] = []
-        for inv in invoices:
+        for inv in readable_invoices:
             cands = generate_candidates_for_invoice(
                 inv,
                 transactions,
@@ -497,7 +501,7 @@ def reconcile(
                     report_warnings.append(f"LLM reconciliation fell back to deterministic scorer ({exc}).")
 
         # Deterministic fallback for invoices still unmatched after LLM adjudication (or when llm is None)
-        remaining_invs = [i for i in invoices if i.invoice_id not in matched_inv_ids]
+        remaining_invs = [i for i in readable_invoices if i.invoice_id not in matched_inv_ids]
         available_txns = [t for t in transactions if t.transaction_id not in matched_txn_ids]
 
         # Precompute exact candidates across remaining invoices to detect competing claims
@@ -610,6 +614,12 @@ def reconcile(
 
     # Add concise diagnostic warnings for unmatched invoices that have actionable causes
     for inv in unmatched_invs:
+        if inv.unreadable:
+            reasons = ", ".join(inv.unreadable_reasons) or "incomplete extraction"
+            report_warnings.append(
+                f"{inv.invoice_id} ({inv.filename}): unreadable — {reasons}."
+            )
+            continue
         if inv.total_amount is None or inv.total_amount <= 0:
             report_warnings.append(
                 f"{inv.invoice_id} ({inv.filename}): unmatched — no valid total_amount was extracted."

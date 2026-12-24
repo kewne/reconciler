@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -54,6 +55,37 @@ class InvoiceDocument(BaseModel):
         description="How text was extracted from the PDF",
     )
     notes: str | None = Field(default=None, description="Additional extracted context or warnings")
+    unreadable: bool = Field(
+        default=False,
+        description="True when extraction did not yield a description, valid amount with currency, and date",
+    )
+    unreadable_reasons: list[str] = Field(
+        default_factory=list,
+        description="Missing or invalid fields that caused this invoice to be marked unreadable",
+    )
+
+    @model_validator(mode="after")
+    def _evaluate_readability(self) -> InvoiceDocument:
+        reasons: list[str] = []
+        has_description = self.extraction_method != "failed" and any(
+            bool(val and val.strip()) for val in (self.vendor, self.invoice_number, self.notes)
+        )
+        if not has_description:
+            reasons.append("missing description")
+        if self.total_amount is None or not math.isfinite(self.total_amount) or self.total_amount <= 0:
+            reasons.append("missing/invalid amount")
+        if not (self.currency and self.currency.strip()):
+            reasons.append("missing currency")
+        if self.invoice_date is None:
+            reasons.append("missing date")
+
+        if reasons:
+            self.unreadable = True
+            self.unreadable_reasons = reasons
+        else:
+            self.unreadable = False
+            self.unreadable_reasons = []
+        return self
 
 
 class MatchCandidate(BaseModel):

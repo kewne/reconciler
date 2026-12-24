@@ -338,30 +338,31 @@ def extract_invoice_from_pdf(
     final_due_date = parse_flexible_date(parsed.due_date)
     final_amount = round(parsed.total_amount, 2) if parsed.total_amount is not None else None
     final_currency = parsed.currency.upper() if parsed.currency else None
+
+    doc = InvoiceDocument(
+        invoice_id=invoice_id,
+        filename=pdf_path.name,
+        file_path=str(pdf_path.resolve()),
+        invoice_number=parsed.invoice_number,
+        vendor=parsed.vendor,
+        invoice_date=final_date,
+        due_date=final_due_date,
+        total_amount=final_amount,
+        currency=final_currency,
+        extraction_method=method,
+        notes=parsed.notes,
+    )
     logger.debug(
-        "Extraction complete: method=%s, total_amount=%r, currency=%r, invoice_date=%s",
+        "Extraction complete: method=%s, total_amount=%r, currency=%r, invoice_date=%s, unreadable=%s%s",
         method,
         final_amount,
         final_currency,
         final_date,
+        doc.unreadable,
+        f" ({', '.join(doc.unreadable_reasons)})" if doc.unreadable else "",
     )
 
-    return (
-        InvoiceDocument(
-            invoice_id=invoice_id,
-            filename=pdf_path.name,
-            file_path=str(pdf_path.resolve()),
-            invoice_number=parsed.invoice_number,
-            vendor=parsed.vendor,
-            invoice_date=final_date,
-            due_date=final_due_date,
-            total_amount=final_amount,
-            currency=final_currency,
-            extraction_method=method,
-            notes=parsed.notes,
-        ),
-        warnings,
-    )
+    return doc, warnings
 
 
 def extract_invoices_from_directories(

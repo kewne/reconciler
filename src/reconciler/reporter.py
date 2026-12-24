@@ -46,6 +46,14 @@ def build_invoice_table(invoice: InvoiceDocument) -> Table:
     return table
 
 
+def _format_unmatched_invoice_status(invoice: InvoiceDocument) -> str:
+    """Return a concise status string for an unmatched invoice."""
+    if not invoice.unreadable:
+        return "Unmatched"
+    reasons = ", ".join(invoice.unreadable_reasons)
+    return f"Unreadable ({reasons})" if reasons else "Unreadable"
+
+
 def print_invoice_table(
     invoice: InvoiceDocument,
     warnings: list[str] | None = None,
@@ -55,6 +63,8 @@ def print_invoice_table(
     out = console or Console()
     table = build_invoice_table(invoice)
     out.print(table)
+    if invoice.unreadable:
+        out.print(f"[bold red]Status:[/bold red] {_format_unmatched_invoice_status(invoice)}")
     for warning in warnings or []:
         out.print(f"[bold yellow]Warning:[/bold yellow] {warning}")
     return table
@@ -160,6 +170,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
     display_names = _invoice_display_names(report.invoices)
     matched_txn_count = sum(len(m.transactions) for m in report.matches)
     matched_invoice_count = len(report.matches)
+    unreadable_invoice_count = sum(1 for inv in report.invoices if inv.unreadable)
 
     dirs = report.invoices_dirs or ([report.invoices_dir] if report.invoices_dir else [])
     if len(dirs) <= 1:
@@ -181,6 +192,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
         f"- **Total Invoice Documents**: {len(report.invoices)}",
         f"- **Matched Invoice Documents**: {matched_invoice_count}",
         f"- **Unmatched Invoice Documents**: {len(report.unmatched_invoices)}",
+        f"- **Unreadable Invoice Documents**: {unreadable_invoice_count}",
         "",
         "## Statement Transactions & Matched Documents",
         "",
@@ -241,13 +253,14 @@ def render_markdown_report(report: ReconciliationReport) -> str:
     else:
         lines.extend(
             [
-                "| Invoice ID | Filename | Invoice # | Vendor | Invoice Date | Total Amount | Extraction |",
-                "| --- | --- | --- | --- | --- | ---: | --- |",
+                "| Invoice ID | Filename | Invoice # | Vendor | Invoice Date | Total Amount | Extraction | Status |",
+                "| --- | --- | --- | --- | --- | ---: | --- | --- |",
             ]
         )
         for inv in report.unmatched_invoices:
             amt_str = _format_amount(inv.total_amount, inv.currency)
             inv_name = display_names.get(inv.invoice_id, inv.filename)
+            status_str = _format_unmatched_invoice_status(inv)
             lines.append(
                 f"| {_escape_md(inv.invoice_id)} "
                 f"| {_escape_md(inv_name)} "
@@ -255,7 +268,8 @@ def render_markdown_report(report: ReconciliationReport) -> str:
                 f"| {_escape_md(inv.vendor)} "
                 f"| {_escape_md(inv.invoice_date)} "
                 f"| {amt_str} "
-                f"| {_escape_md(inv.extraction_method)} |"
+                f"| {_escape_md(inv.extraction_method)} "
+                f"| {_escape_md(status_str)} |"
             )
 
     if report.warnings:
@@ -284,6 +298,7 @@ def print_console_report(
     out = console or Console()
     matched_txn_count = sum(len(m.transactions) for m in report.matches)
     matched_invoice_count = len(report.matches)
+    unreadable_invoice_count = sum(1 for inv in report.invoices if inv.unreadable)
 
     out.print(
         Panel.fit(
@@ -292,7 +307,8 @@ def print_console_report(
             f"[yellow]{len(report.unmatched_transactions)} unmatched[/yellow]\n"
             f"[bold]Invoices:[/bold] {len(report.invoices)} total | "
             f"[green]{matched_invoice_count} matched[/green] | "
-            f"[yellow]{len(report.unmatched_invoices)} unmatched[/yellow]\n"
+            f"[yellow]{len(report.unmatched_invoices)} unmatched[/yellow] | "
+            f"[red]{unreadable_invoice_count} unreadable[/red]\n"
             f"[bold]Model:[/bold] {report.model_name}",
             title="Reconciliation Summary",
         )
@@ -344,13 +360,17 @@ def print_console_report(
         unmatched_inv_table.add_column("Filename")
         unmatched_inv_table.add_column("Vendor")
         unmatched_inv_table.add_column("Amount", justify="right")
+        unmatched_inv_table.add_column("Status")
         for inv in report.unmatched_invoices:
             amt = _format_amount(inv.total_amount, inv.currency)
+            status = _format_unmatched_invoice_status(inv)
+            status_cell = f"[red]{status}[/red]" if inv.unreadable else status
             unmatched_inv_table.add_row(
                 inv.invoice_id,
                 display_names.get(inv.invoice_id, inv.filename),
                 inv.vendor or "—",
                 amt,
+                status_cell,
             )
         out.print(unmatched_inv_table)
 

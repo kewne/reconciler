@@ -1199,7 +1199,7 @@ def test_invoice_currency_none_and_eur_guard_against_usd_default(tmp_path: Path)
     assert llm_by_name["euro_invoice.pdf"].currency == "EUR"
     assert llm_by_name["no_currency.pdf"].currency is None
 
-    # Invoice with currency=None matches a EUR bank transaction cleanly
+    # Invoice with currency=None is marked unreadable and excluded from matching; EUR invoice matches cleanly
     txns = [
         BankTransaction(
             transaction_id="TXN-001",
@@ -1228,7 +1228,12 @@ def test_invoice_currency_none_and_eur_guard_against_usd_default(tmp_path: Path)
         model_name="bonsai-2",
         llm=None,
     )
-    assert len(report.matches) == 2
+    assert len(report.matches) == 1
+    assert report.matches[0].invoice.filename == "euro_invoice.pdf"
+    assert len(report.unmatched_invoices) == 1
+    assert report.unmatched_invoices[0].filename == "no_currency.pdf"
+    assert report.unmatched_invoices[0].unreadable is True
+    assert report.unmatched_invoices[0].unreadable_reasons == ["missing currency"]
 
     # Explicit USD vs EUR mismatch without FX emits a clear diagnostic warning
     usd_inv = InvoiceDocument(
@@ -1685,6 +1690,135 @@ def test_extract_invoice_cli_debug_flag_scanned_vision_and_llm(
     assert "Extraction complete: method=vision" in result.output
     assert len(pdf_logger.handlers) == before_pdf_handlers
     assert len(llm_logger.handlers) == before_llm_handlers
+
+
+def test_invoice_document_readability_validation() -> None:
+    valid = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="ok.pdf",
+        file_path="/tmp/ok.pdf",
+        vendor="Acme Corp",
+        invoice_date=date(2026, 4, 1),
+        total_amount=50.0,
+        currency="EUR",
+    )
+    assert valid.unreadable is False
+    assert valid.unreadable_reasons == []
+
+    no_desc = InvoiceDocument(
+        invoice_id="INV-002",
+        filename="nodesc.pdf",
+        file_path="/tmp/nodesc.pdf",
+        invoice_date=date(2026, 4, 1),
+        total_amount=50.0,
+        currency="EUR",
+    )
+    assert no_desc.unreadable is True
+    assert no_desc.unreadable_reasons == ["missing description"]
+
+    no_currency_or_date = InvoiceDocument(
+        invoice_id="INV-003",
+        filename="partial.pdf",
+        file_path="/tmp/partial.pdf",
+        vendor="Acme Corp",
+        total_amount=0.0,
+    )
+    assert no_currency_or_date.unreadable is True
+    assert no_currency_or_date.unreadable_reasons == [
+        "missing/invalid amount",
+        "missing currency",
+        "missing date",
+    ]
+
+    failed = InvoiceDocument(
+        invoice_id="INV-004",
+        filename="empty.pdf",
+        file_path="/tmp/empty.pdf",
+        extraction_method="failed",
+        notes="Failed to extract text from PDF.",
+    )
+    assert failed.unreadable is True
+    assert "missing description" in failed.unreadable_reasons
+
+
+def test_reconcile_marks_unreadable_invoices_and_reports_them() -> None:
+    from rich.console import Console
+
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 4, 10),
+            description="Payment Acme Corp",
+            amount=100.00,
+            raw_amount=-100.00,
+            direction="debit",
+            currency="EUR",
+        )
+    ]
+    unreadable_inv = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="missing_date.pdf",
+        file_path="/tmp/missing_date.pdf",
+        vendor="Acme Corp",
+        invoice_date=None,
+        total_amount=100.00,
+        currency="EUR",
+    )
+    readable_unmatched = InvoiceDocument(
+        invoice_id="INV-002",
+        filename="unmatched_ok.pdf",
+        file_path="/tmp/unmatched_ok.pdf",
+        vendor="Other Vendor",
+        invoice_date=date(2026, 4, 10),
+        total_amount=999.00,
+        currency="EUR",
+    )
+
+    report = reconcile(
+        transactions=txns,
+        invoices=[unreadable_inv, readable_unmatched],
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=None,
+    )
+
+    assert report.matches == []
+    assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-001", "INV-002"]
+    assert any("INV-001" in w and "unreadable" in w and "missing date" in w for w in report.warnings)
+
+    md = render_markdown_report(report)
+    assert "- **Unmatched Invoice Documents**: 2" in md
+    assert "- **Unreadable Invoice Documents**: 1" in md
+    assert "| Unreadable (missing date) |" in md
+    assert "| Unmatched |" in md
+
+    console = Console(record=True, width=160)
+    print_console_report(report, console=console)
+    console_text = console.export_text()
+    assert "1 unreadable" in console_text
+    assert "Unreadable (missing date)" in console_text
+    assert "Unmatched" in console_text
+
+
+def test_extract_invoice_cli_shows_unreadable_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = tmp_path / "no_date.pdf"
+    _make_text_pdf(
+        pdf_path,
+        [
+            "Acme Services LDA",
+            "Total a Pagar: 250,00 EUR",
+        ],
+    )
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda model, base_url: None)
+
+    runner = CliRunner()
+    result = runner.invoke(extract_invoice_app, [str(pdf_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Unreadable (missing date)" in result.output
 
 
 
