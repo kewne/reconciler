@@ -196,8 +196,8 @@ def render_markdown_report(report: ReconciliationReport) -> str:
         "",
         "## Statement Transactions & Matched Documents",
         "",
-        "| Txn ID | Date | Description | Amount | Status | Matched Invoice Document(s) | Invoice # | Confidence | Rationale |",
-        "| --- | --- | --- | ---: | --- | --- | --- | --- | --- |",
+        "| Txn ID | Date | Description | Amount | Status | Method | Matched Invoice Document(s) | Invoice # | Confidence | Rationale |",
+        "| --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- |",
     ]
 
     for txn in report.transactions:
@@ -206,12 +206,14 @@ def render_markdown_report(report: ReconciliationReport) -> str:
             doc_names = display_names.get(match.invoice.invoice_id, match.invoice.filename)
             inv_nums = match.invoice.invoice_number or "—"
             status = f"Matched ({match.match_type})"
+            method = match.match_source
             conf = match.confidence
             rationale = match.rationale
         else:
             doc_names = "—"
             inv_nums = "—"
             status = "Unmatched"
+            method = "—"
             conf = "—"
             rationale = "No matching invoice found"
 
@@ -221,6 +223,7 @@ def render_markdown_report(report: ReconciliationReport) -> str:
             f"| {_escape_md(txn.description)} "
             f"| {_format_amount(txn.amount, txn.currency)} "
             f"| {_escape_md(status)} "
+            f"| {_escape_md(method)} "
             f"| {_escape_md(doc_names)} "
             f"| {_escape_md(inv_nums)} "
             f"| {_escape_md(conf)} "
@@ -319,6 +322,7 @@ def print_console_report(
     txn_table.add_column("Date", no_wrap=True)
     txn_table.add_column("Description")
     txn_table.add_column("Amount", justify="right", no_wrap=True)
+    txn_table.add_column("Method", no_wrap=True)
     txn_table.add_column("Matched Document(s)", style="green")
 
     display_names = _invoice_display_names(report.invoices)
@@ -328,13 +332,16 @@ def print_console_report(
         if match:
             doc_name = display_names.get(match.invoice.invoice_id, match.invoice.filename)
             docs = f"{doc_name} ({match.invoice.invoice_number or match.invoice.invoice_id})"
+            method = match.match_source
         else:
             docs = "[yellow]UNMATCHED[/yellow]"
+            method = "—"
         txn_table.add_row(
             txn.transaction_id,
             str(txn.transaction_date or "—"),
             txn.description,
             _format_amount(txn.amount, txn.currency),
+            method,
             docs,
         )
     out.print(txn_table)

@@ -106,6 +106,7 @@ class TransactionMatch(BaseModel):
     transactions: list[BankTransaction]
     invoice: InvoiceDocument
     match_type: Literal["one_to_one", "many_to_one"]
+    match_source: Literal["llm", "heuristic"] = "heuristic"
     confidence: Literal["high", "medium", "low"] = "medium"
     rationale: str = ""
 

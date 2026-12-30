@@ -1998,3 +1998,100 @@ def test_reconcile_prefers_exact_one_to_one_over_many_to_one() -> None:
     assert [t.transaction_id for t in by_inv["INV-001"].transactions] == ["TXN-001"]
     assert by_inv["INV-002"].match_type == "one_to_one"
     assert [t.transaction_id for t in by_inv["INV-002"].transactions] == ["TXN-003"]
+
+
+def test_reconcile_records_and_renders_match_source_llm_vs_heuristic() -> None:
+    from rich.console import Console
+
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 5, 10),
+            description="ACH Acme Cloud",
+            amount=100.00,
+            raw_amount=-100.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-002",
+            transaction_date=date(2026, 5, 12),
+            description="ACH Beta Supplies",
+            amount=200.00,
+            raw_amount=-200.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-003",
+            transaction_date=date(2026, 5, 15),
+            description="Unmatched Coffee",
+            amount=5.00,
+            raw_amount=-5.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-001",
+            filename="acme.pdf",
+            file_path="/tmp/acme.pdf",
+            vendor="Acme Cloud",
+            invoice_number="INV-101",
+            invoice_date=date(2026, 5, 9),
+            total_amount=100.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-002",
+            filename="beta.pdf",
+            file_path="/tmp/beta.pdf",
+            vendor="Beta Supplies",
+            invoice_number="INV-102",
+            invoice_date=date(2026, 5, 11),
+            total_amount=200.00,
+            currency="EUR",
+        ),
+    ]
+
+    # LLM matches INV-001 only; INV-002 falls back to deterministic heuristic scorer
+    fake_llm = FakeToolCallingLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"decisions": ['
+                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001"], '
+                    '"confidence": "high", "rationale": "Exact match"}'
+                    "]}"
+                )
+            )
+        ]
+    )
+
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=fake_llm,
+    )
+
+    by_inv = {m.invoice.invoice_id: m for m in report.matches}
+    assert by_inv["INV-001"].match_source == "llm"
+    assert by_inv["INV-002"].match_source == "heuristic"
+
+    md = render_markdown_report(report)
+    assert "| Status | Method | Matched Invoice Document(s) |" in md
+    assert "| Matched (one_to_one) | llm | acme.pdf |" in md
+    assert "| Matched (one_to_one) | heuristic | beta.pdf |" in md
+    assert "| Unmatched | — | — |" in md
+
+    console = Console(record=True, width=160)
+    print_console_report(report, console=console)
+    console_text = console.export_text()
+    assert "Method" in console_text
+    assert "llm" in console_text
+    assert "heuristic" in console_text
+

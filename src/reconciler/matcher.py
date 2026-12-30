@@ -373,6 +373,7 @@ def reconcile(
         transaction_ids: list[str],
         confidence: str,
         rationale: str,
+        match_source: Literal["llm", "heuristic"],
     ) -> str:
         if invoice_id not in inv_by_id:
             return f"Error: Unknown invoice_id '{invoice_id}'."
@@ -402,6 +403,7 @@ def reconcile(
                 transactions=matched_txns,
                 invoice=inv_by_id[invoice_id],
                 match_type=match_type,
+                match_source=match_source,
                 confidence=conf,
                 rationale=rationale,
             )
@@ -506,6 +508,7 @@ def reconcile(
                             item.transaction_ids,
                             item.confidence,
                             item.rationale,
+                            match_source="llm",
                         )
                 except Exception as exc:
                     report_warnings.append(f"LLM reconciliation fell back to deterministic scorer ({exc}).")
@@ -575,6 +578,7 @@ def reconcile(
                     top.transaction_ids,
                     "high" if top.score >= 0.85 else "medium",
                     f"Matched by deterministic scorer ({top.reason}).",
+                    match_source="heuristic",
                 )
                 continue
 
@@ -593,6 +597,7 @@ def reconcile(
                         top.transaction_ids,
                         "high" if top.score >= 0.80 else "medium",
                         f"Matched by deterministic exact-amount fallback ({top.reason}).",
+                        match_source="heuristic",
                     )
                     continue
                 if (
@@ -605,6 +610,7 @@ def reconcile(
                         top.transaction_ids,
                         "medium",
                         f"Matched by deterministic scorer over runner-up ({top.reason}).",
+                        match_source="heuristic",
                     )
                     continue
             elif not exact_one_to_one:
@@ -628,6 +634,7 @@ def reconcile(
                         top.transaction_ids,
                         "medium",
                         f"Matched by deterministic many-to-one fallback ({top.reason}).",
+                        match_source="heuristic",
                     )
 
     unmatched_txns = [t for t in transactions if t.transaction_id not in matched_txn_ids]
