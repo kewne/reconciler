@@ -360,14 +360,14 @@ def test_many_to_one_direction_guard_same_day_fees_and_no_txn_reuse() -> None:
     )
     assert all("TXN-CREDIT" not in c.transaction_ids for c in cands)
 
-    # Attempting to reuse a transaction across two invoices must be rejected
+    # Attempting to reuse a transaction across two invoices in Stage 2 LLM must be rejected
     second_inv = InvoiceDocument(
         invoice_id="INV-DUP",
         filename="dup.pdf",
         file_path="/tmp/dup.pdf",
         vendor="Other",
         invoice_date=date(2026, 10, 3),
-        total_amount=0.42,
+        total_amount=0.44,
         currency="EUR",
     )
     fake_llm = FakeToolCallingLLM(
@@ -377,7 +377,7 @@ def test_many_to_one_direction_guard_same_day_fees_and_no_txn_reuse() -> None:
                     '{"decisions": ['
                     '{"invoice_id": "INV-FEE", "transaction_ids": ["TXN-1", "TXN-2", "TXN-3", "TXN-4"], '
                     '"confidence": "high", "rationale": "Bank fees sum to 0.68."}, '
-                    '{"invoice_id": "INV-DUP", "transaction_ids": ["TXN-4"], '
+                    '{"invoice_id": "INV-DUP", "transaction_ids": ["TXN-3", "TXN-4"], '
                     '"confidence": "high", "rationale": "Duplicate attempt."}'
                     "]}"
                 )
@@ -394,6 +394,7 @@ def test_many_to_one_direction_guard_same_day_fees_and_no_txn_reuse() -> None:
     )
     assert len(report.matches) == 1
     assert report.matches[0].invoice.invoice_id == "INV-FEE"
+    assert report.matches[0].match_source == "llm"
     assert [i.invoice_id for i in report.unmatched_invoices] == ["INV-DUP"]
 
 
@@ -1150,7 +1151,7 @@ def test_exact_amount_matches_without_vendor_token_overlap() -> None:
 
     matched_by_inv = {m.invoice.invoice_id: [t.transaction_id for t in m.transactions] for m in report.matches}
     assert matched_by_inv["INV-001"] == ["TXN-001"]
-    assert set(matched_by_inv["INV-002"]) == {"TXN-002", "TXN-003", "TXN-004", "TXN-005"}
+    assert "INV-002" not in matched_by_inv
     assert "INV-003" not in matched_by_inv
     assert "INV-004" not in matched_by_inv
     assert any("INV-003" in w and "ambiguous" in w for w in report.warnings)
@@ -1339,18 +1340,33 @@ def test_accent_normalized_tokenization_and_exact_amount_priority() -> None:
 
 
 def test_batched_llm_adjudication_for_many_invoices() -> None:
-    txns = [
-        BankTransaction(
-            transaction_id=f"TXN-{i:03d}",
-            transaction_date=date(2026, 10, i),
-            description=f"VENDOR {i}",
-            amount=float(10 * i),
-            raw_amount=-float(10 * i),
-            direction="debit",
-            currency="EUR",
+    # Each invoice is a 2-transaction many-to-one match so all 6 reach Stage 2 LLM batching
+    txns: list[BankTransaction] = []
+    for i in range(1, 7):
+        part_a = round(100.0 * i + 0.30, 2)
+        part_b = round(100.0 * i + 0.70, 2)
+        txns.append(
+            BankTransaction(
+                transaction_id=f"TXN-{i:03d}A",
+                transaction_date=date(2026, 10, i),
+                description=f"VENDOR {i}",
+                amount=part_a,
+                raw_amount=-part_a,
+                direction="debit",
+                currency="EUR",
+            )
         )
-        for i in range(1, 7)
-    ]
+        txns.append(
+            BankTransaction(
+                transaction_id=f"TXN-{i:03d}B",
+                transaction_date=date(2026, 10, i),
+                description=f"VENDOR {i}",
+                amount=part_b,
+                raw_amount=-part_b,
+                direction="debit",
+                currency="EUR",
+            )
+        )
     invoices = [
         InvoiceDocument(
             invoice_id=f"INV-{i:03d}",
@@ -1358,7 +1374,7 @@ def test_batched_llm_adjudication_for_many_invoices() -> None:
             file_path=f"/tmp/inv_{i}.pdf",
             vendor=f"Vendor {i}",
             invoice_date=date(2026, 10, i),
-            total_amount=float(10 * i),
+            total_amount=round(200.0 * i + 1.00, 2),
             currency="EUR",
         )
         for i in range(1, 7)
@@ -1369,18 +1385,18 @@ def test_batched_llm_adjudication_for_many_invoices() -> None:
             AIMessage(
                 content=(
                     '{"decisions": ['
-                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001"], "confidence": "high", "rationale": "m1"},'
-                    '{"invoice_id": "INV-002", "transaction_ids": ["TXN-002"], "confidence": "high", "rationale": "m2"},'
-                    '{"invoice_id": "INV-003", "transaction_ids": ["TXN-003"], "confidence": "high", "rationale": "m3"},'
-                    '{"invoice_id": "INV-004", "transaction_ids": ["TXN-004"], "confidence": "high", "rationale": "m4"}'
+                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001A", "TXN-001B"], "confidence": "high", "rationale": "m1"},'
+                    '{"invoice_id": "INV-002", "transaction_ids": ["TXN-002A", "TXN-002B"], "confidence": "high", "rationale": "m2"},'
+                    '{"invoice_id": "INV-003", "transaction_ids": ["TXN-003A", "TXN-003B"], "confidence": "high", "rationale": "m3"},'
+                    '{"invoice_id": "INV-004", "transaction_ids": ["TXN-004A", "TXN-004B"], "confidence": "high", "rationale": "m4"}'
                     "]}"
                 )
             ),
             AIMessage(
                 content=(
                     '{"decisions": ['
-                    '{"invoice_id": "INV-005", "transaction_ids": ["TXN-005"], "confidence": "high", "rationale": "m5"},'
-                    '{"invoice_id": "INV-006", "transaction_ids": ["TXN-006"], "confidence": "high", "rationale": "m6"}'
+                    '{"invoice_id": "INV-005", "transaction_ids": ["TXN-005A", "TXN-005B"], "confidence": "high", "rationale": "m5"},'
+                    '{"invoice_id": "INV-006", "transaction_ids": ["TXN-006A", "TXN-006B"], "confidence": "high", "rationale": "m6"}'
                     "]}"
                 )
             ),
@@ -1396,6 +1412,7 @@ def test_batched_llm_adjudication_for_many_invoices() -> None:
     )
     assert fake_llm._idx == 2
     assert len(report.matches) == 6
+    assert all(m.match_source == "llm" for m in report.matches)
     assert report.unmatched_invoices == []
 
 
@@ -2017,13 +2034,22 @@ def test_reconcile_records_and_renders_match_source_llm_vs_heuristic() -> None:
             transaction_id="TXN-002",
             transaction_date=date(2026, 5, 12),
             description="ACH Beta Supplies",
-            amount=200.00,
-            raw_amount=-200.00,
+            amount=120.00,
+            raw_amount=-120.00,
             direction="debit",
             currency="EUR",
         ),
         BankTransaction(
             transaction_id="TXN-003",
+            transaction_date=date(2026, 5, 13),
+            description="ACH Beta Supplies",
+            amount=80.00,
+            raw_amount=-80.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-004",
             transaction_date=date(2026, 5, 15),
             description="Unmatched Coffee",
             amount=5.00,
@@ -2055,14 +2081,14 @@ def test_reconcile_records_and_renders_match_source_llm_vs_heuristic() -> None:
         ),
     ]
 
-    # LLM matches INV-001 only; INV-002 falls back to deterministic heuristic scorer
+    # Stage 1 heuristic matches INV-001 (1-to-1); Stage 2 LLM matches INV-002 (many-to-one)
     fake_llm = FakeToolCallingLLM(
         responses=[
             AIMessage(
                 content=(
                     '{"decisions": ['
-                    '{"invoice_id": "INV-001", "transaction_ids": ["TXN-001"], '
-                    '"confidence": "high", "rationale": "Exact match"}'
+                    '{"invoice_id": "INV-002", "transaction_ids": ["TXN-002", "TXN-003"], '
+                    '"confidence": "high", "rationale": "Split payments sum to 200.00"}'
                     "]}"
                 )
             )
@@ -2079,13 +2105,13 @@ def test_reconcile_records_and_renders_match_source_llm_vs_heuristic() -> None:
     )
 
     by_inv = {m.invoice.invoice_id: m for m in report.matches}
-    assert by_inv["INV-001"].match_source == "llm"
-    assert by_inv["INV-002"].match_source == "heuristic"
+    assert by_inv["INV-001"].match_source == "heuristic"
+    assert by_inv["INV-002"].match_source == "llm"
 
     md = render_markdown_report(report)
     assert "| Status | Method | Matched Invoice Document(s) |" in md
-    assert "| Matched (one_to_one) | llm | acme.pdf |" in md
-    assert "| Matched (one_to_one) | heuristic | beta.pdf |" in md
+    assert "| Matched (one_to_one) | heuristic | acme.pdf |" in md
+    assert "| Matched (many_to_one) | llm | beta.pdf |" in md
     assert "| Unmatched | — | — |" in md
 
     console = Console(record=True, width=160)
@@ -2094,4 +2120,253 @@ def test_reconcile_records_and_renders_match_source_llm_vs_heuristic() -> None:
     assert "Method" in console_text
     assert "llm" in console_text
     assert "heuristic" in console_text
+
+
+def test_heuristic_stage_breaks_ties_using_date_and_description_and_cascades() -> None:
+    txns = [
+        # Two 50.00 EUR transactions on the same day: one matches Acme, one is generic
+        BankTransaction(
+            transaction_id="TXN-ACME",
+            transaction_date=date(2026, 6, 10),
+            description="COMPRA ACME CLOUD",
+            amount=50.00,
+            raw_amount=-50.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-GENERIC",
+            transaction_date=date(2026, 6, 10),
+            description="PAG SERVICOS ENT 12345",
+            amount=50.00,
+            raw_amount=-50.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        # Two 75.00 EUR transactions with generic descriptions on different dates
+        BankTransaction(
+            transaction_id="TXN-NEAR-DATE",
+            transaction_date=date(2026, 6, 12),
+            description="DEBITO DIRETO",
+            amount=75.00,
+            raw_amount=-75.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-FAR-DATE",
+            transaction_date=date(2026, 7, 10),
+            description="DEBITO DIRETO",
+            amount=75.00,
+            raw_amount=-75.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-ACME",
+            filename="acme.pdf",
+            file_path="/tmp/acme.pdf",
+            vendor="Acme Cloud",
+            invoice_date=date(2026, 6, 9),
+            total_amount=50.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-OTHER",
+            filename="other.pdf",
+            file_path="/tmp/other.pdf",
+            vendor="Other Utility",
+            invoice_date=date(2026, 6, 9),
+            total_amount=50.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-DATE",
+            filename="date_tie.pdf",
+            file_path="/tmp/date_tie.pdf",
+            vendor="Generic Vendor",
+            invoice_date=date(2026, 6, 10),
+            total_amount=75.00,
+            currency="EUR",
+        ),
+    ]
+
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=None,
+    )
+
+    by_inv = {m.invoice.invoice_id: [t.transaction_id for t in m.transactions] for m in report.matches}
+    # Pass 1 matches INV-ACME -> TXN-ACME via description, unblocking INV-OTHER -> TXN-GENERIC in Pass 2
+    assert by_inv["INV-ACME"] == ["TXN-ACME"]
+    assert by_inv["INV-OTHER"] == ["TXN-GENERIC"]
+    # Date proximity breaks the tie between TXN-NEAR-DATE and TXN-FAR-DATE
+    assert by_inv["INV-DATE"] == ["TXN-NEAR-DATE"]
+    assert all(m.match_source == "heuristic" for m in report.matches)
+
+
+def test_heuristic_defers_close_ties_and_passes_only_unmatched_to_llm() -> None:
+    captured_prompts: list[str] = []
+
+    class CapturingFakeLLM(FakeToolCallingLLM):
+        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+            captured_prompts.append("\n".join(str(m.content) for m in messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-CLEAR",
+            transaction_date=date(2026, 7, 5),
+            description="ACH CLEAR VENDOR",
+            amount=100.00,
+            raw_amount=-100.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-TIE",
+            transaction_date=date(2026, 7, 6),
+            description="COMPRA CARTAO 1111",
+            amount=40.00,
+            raw_amount=-40.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-M1",
+            transaction_date=date(2026, 7, 7),
+            description="SPLIT FEE A",
+            amount=12.00,
+            raw_amount=-12.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-M2",
+            transaction_date=date(2026, 7, 7),
+            description="SPLIT FEE B",
+            amount=8.00,
+            raw_amount=-8.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-CLEAR",
+            filename="clear.pdf",
+            file_path="/tmp/clear.pdf",
+            vendor="Clear Vendor",
+            invoice_date=date(2026, 7, 4),
+            total_amount=100.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-TIE-A",
+            filename="tie_a.pdf",
+            file_path="/tmp/tie_a.pdf",
+            vendor="Alpha Co",
+            invoice_date=date(2026, 7, 5),
+            total_amount=40.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-TIE-B",
+            filename="tie_b.pdf",
+            file_path="/tmp/tie_b.pdf",
+            vendor="Beta Co",
+            invoice_date=date(2026, 7, 5),
+            total_amount=40.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-MANY",
+            filename="many.pdf",
+            file_path="/tmp/many.pdf",
+            vendor="Split Fee Vendor",
+            invoice_date=date(2026, 7, 7),
+            total_amount=20.00,
+            currency="EUR",
+        ),
+    ]
+
+    fake_llm = CapturingFakeLLM(
+        responses=[
+            AIMessage(
+                content=(
+                    '{"decisions": ['
+                    '{"invoice_id": "INV-MANY", "transaction_ids": ["TXN-M1", "TXN-M2"], '
+                    '"confidence": "high", "rationale": "Sum to 20.00"}'
+                    "]}"
+                )
+            )
+        ]
+    )
+
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=fake_llm,
+    )
+
+    assert len(captured_prompts) == 1
+    llm_payload = captured_prompts[0]
+    assert "INV-CLEAR" not in llm_payload
+    assert "TXN-CLEAR" not in llm_payload
+    assert "INV-TIE-A" in llm_payload
+    assert "INV-TIE-B" in llm_payload
+    assert "INV-MANY" in llm_payload
+
+    by_inv = {m.invoice.invoice_id: m for m in report.matches}
+    assert by_inv["INV-CLEAR"].match_source == "heuristic"
+    assert by_inv["INV-MANY"].match_source == "llm"
+    assert set(t.transaction_id for t in by_inv["INV-MANY"].transactions) == {"TXN-M1", "TXN-M2"}
+    assert "INV-TIE-A" not in by_inv
+    assert "INV-TIE-B" not in by_inv
+
+
+def test_reconcile_skips_llm_when_heuristic_matches_all_invoices() -> None:
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2026, 8, 10),
+            description="ACH ACME",
+            amount=150.00,
+            raw_amount=-150.00,
+            direction="debit",
+            currency="EUR",
+        )
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-001",
+            filename="acme.pdf",
+            file_path="/tmp/acme.pdf",
+            vendor="Acme",
+            invoice_date=date(2026, 8, 9),
+            total_amount=150.00,
+            currency="EUR",
+        )
+    ]
+    fake_llm = FakeToolCallingLLM(responses=[AIMessage(content='{"decisions": []}')])
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=fake_llm,
+    )
+    assert fake_llm._idx == 0
+    assert len(report.matches) == 1
+    assert report.matches[0].match_source == "heuristic"
 

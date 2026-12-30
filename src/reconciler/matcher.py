@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date
 import itertools
 import json
@@ -347,6 +348,122 @@ def _batch_candidate_bundle(
     return batches
 
 
+_HEURISTIC_TIE_MARGIN = 0.15
+
+
+@dataclass(frozen=True)
+class _ExactPair:
+    invoice_id: str
+    transaction_id: str
+    amount_diff: float
+    date_score: float
+    text_score: float
+    tie_score: float
+    fx_note: str | None
+
+
+def _pair_sort_key(pair: _ExactPair) -> tuple[float, float, float, float]:
+    return (
+        round(pair.amount_diff, 2),
+        -pair.tie_score,
+        -pair.date_score,
+        -pair.text_score,
+    )
+
+
+def _clearly_beats(best: _ExactPair, runner_up: _ExactPair) -> bool:
+    best_diff = round(best.amount_diff, 2)
+    runner_diff = round(runner_up.amount_diff, 2)
+    if best_diff < runner_diff:
+        return True
+    if best_diff > runner_diff:
+        return False
+    return (best.tie_score - runner_up.tie_score) >= _HEURISTIC_TIE_MARGIN
+
+
+def _match_heuristic_one_to_one(
+    readable_invoices: list[InvoiceDocument],
+    transactions: list[BankTransaction],
+    amount_tolerance: float,
+    date_window_days: int,
+) -> list[_ExactPair]:
+    """Iteratively match 1-to-1 exact-amount pairs, breaking ties with date + description."""
+    inv_order = {inv.invoice_id: idx for idx, inv in enumerate(readable_invoices)}
+    all_pairs: list[_ExactPair] = []
+    for inv in readable_invoices:
+        if inv.total_amount is None or inv.total_amount <= 0:
+            continue
+        inv_amount = round(inv.total_amount, 2)
+        for txn in transactions:
+            converted = _convert_txn_amount_for_invoice(txn, inv)
+            if converted is None:
+                continue
+            effective_amount, fx_note = converted
+            diff = abs(inv_amount - effective_amount)
+            if diff > amount_tolerance:
+                continue
+            dt_score = _date_score([txn], inv, date_window_days)
+            txt_score = _text_similarity([txn], inv)
+            tie_score = round(0.5 * dt_score + 0.5 * txt_score, 3)
+            all_pairs.append(
+                _ExactPair(
+                    invoice_id=inv.invoice_id,
+                    transaction_id=txn.transaction_id,
+                    amount_diff=round(diff, 2),
+                    date_score=dt_score,
+                    text_score=txt_score,
+                    tie_score=tie_score,
+                    fx_note=fx_note,
+                )
+            )
+
+    matched_invs: set[str] = set()
+    matched_txns: set[str] = set()
+    winners: list[_ExactPair] = []
+
+    while True:
+        by_inv: dict[str, list[_ExactPair]] = {}
+        by_txn: dict[str, list[_ExactPair]] = {}
+        for pair in all_pairs:
+            if pair.invoice_id in matched_invs or pair.transaction_id in matched_txns:
+                continue
+            by_inv.setdefault(pair.invoice_id, []).append(pair)
+            by_txn.setdefault(pair.transaction_id, []).append(pair)
+
+        if not by_inv:
+            break
+
+        for pairs in by_inv.values():
+            pairs.sort(key=_pair_sort_key)
+        for pairs in by_txn.values():
+            pairs.sort(key=_pair_sort_key)
+
+        round_winners: list[_ExactPair] = []
+        for inv_id, inv_pairs in by_inv.items():
+            top = inv_pairs[0]
+            if len(inv_pairs) > 1 and not _clearly_beats(top, inv_pairs[1]):
+                continue
+            txn_pairs = by_txn[top.transaction_id]
+            if txn_pairs[0].invoice_id != inv_id:
+                continue
+            if len(txn_pairs) > 1 and not _clearly_beats(txn_pairs[0], txn_pairs[1]):
+                continue
+            if top.date_score < 0.35 and top.text_score == 0.0:
+                continue
+            round_winners.append(top)
+
+        if not round_winners:
+            break
+
+        round_winners.sort(key=lambda p: inv_order[p.invoice_id])
+        for winner in round_winners:
+            matched_invs.add(winner.invoice_id)
+            matched_txns.add(winner.transaction_id)
+            winners.append(winner)
+
+    return winners
+
+
 def reconcile(
     transactions: list[BankTransaction],
     invoices: list[InvoiceDocument],
@@ -414,228 +531,133 @@ def reconcile(
 
     readable_invoices = [i for i in invoices if not i.unreadable]
 
-    # Batched LLM adjudication over precomputed candidate matches
     if transactions and readable_invoices:
-        candidate_bundle: list[dict[str, object]] = []
-        for inv in readable_invoices:
-            cands = generate_candidates_for_invoice(
-                inv,
-                transactions,
-                amount_tolerance=amount_tolerance,
-                date_window_days=date_window_days,
-                max_group_size=max_group_size,
+        # Stage 1: Deterministic 1-to-1 exact-amount heuristic with date + description tie-breaking
+        heuristic_winners = _match_heuristic_one_to_one(
+            readable_invoices=readable_invoices,
+            transactions=transactions,
+            amount_tolerance=amount_tolerance,
+            date_window_days=date_window_days,
+        )
+        for pair in heuristic_winners:
+            reason = (
+                f"1-to-1 amount diff={pair.amount_diff:.2f}, "
+                f"date_score={pair.date_score:.2f}, text_sim={pair.text_score:.2f}, "
+                f"tie_score={pair.tie_score:.2f}"
             )
-            if cands:
-                candidate_bundle.append(
-                    {
-                        "invoice": {
-                            "invoice_id": inv.invoice_id,
-                            "filename": inv.filename,
-                            "invoice_number": inv.invoice_number,
-                            "vendor": inv.vendor,
-                            "invoice_date": str(inv.invoice_date) if inv.invoice_date else None,
-                            "due_date": str(inv.due_date) if inv.due_date else None,
-                            "total_amount": inv.total_amount,
-                            "currency": inv.currency,
-                        },
-                        "candidates": [
-                            {
-                                **c.model_dump(),
-                                "transactions": [
-                                    {
-                                        "transaction_id": tid,
-                                        "date": (
-                                            str(txn_by_id[tid].transaction_date)
-                                            if txn_by_id[tid].transaction_date
-                                            else None
-                                        ),
-                                        "description": txn_by_id[tid].description,
-                                        "amount": txn_by_id[tid].amount,
-                                        "currency": txn_by_id[tid].currency,
-                                        "exchange_rate": txn_by_id[tid].exchange_rate,
-                                        "original_amount": txn_by_id[tid].original_amount,
-                                        "original_currency": txn_by_id[tid].original_currency,
-                                        "reference": txn_by_id[tid].reference,
-                                    }
-                                    for tid in c.transaction_ids
-                                    if tid in txn_by_id
-                                ],
-                            }
-                            for c in cands[:3]
-                        ],
-                    }
-                )
-
-        if candidate_bundle and llm is not None:
-            system_prompt = (
-                "You are a meticulous financial reconciliation assistant. Review each invoice "
-                "and its candidate bank transaction matches (1-to-1 or many-to-one, where "
-                "multiple transactions sum to a single invoice). Candidate totals are already "
-                "converted into the invoice currency when an exchange_rate was parsed from "
-                "the transaction description. An exact amount match within tolerance on a "
-                "plausible date is strong evidence of a match even when the bank description "
-                "uses generic payment labels (e.g. PAG SERVICOS, DEBITO DIRETO, COMPRA CARTAO, "
-                "TRF SEPA) or a trade/merchant name that differs from the legal vendor name on "
-                "the invoice. Prefer exact 1-to-1 matches over many-to-one combinations whenever "
-                "an individual transaction matches an invoice amount within tolerance. Return all "
-                "confirmed matches where amounts align within tolerance, "
-                "never reuse a transaction_id across invoices, and never force weak or "
-                "conflicting matches."
+            if pair.fx_note:
+                reason = f"{reason} ({pair.fx_note})"
+            _record_match_internal(
+                pair.invoice_id,
+                [pair.transaction_id],
+                "high" if pair.tie_score >= 0.75 else "medium",
+                f"Matched by heuristic ({reason}).",
+                match_source="heuristic",
             )
-            for batch in _batch_candidate_bundle(candidate_bundle):
-                # Filter out candidates whose transactions were already claimed by an earlier batch
-                filtered_batch: list[dict[str, object]] = []
-                for entry in batch:
-                    avail_cands = [
-                        cand
-                        for cand in entry["candidates"]  # type: ignore[index]
-                        if all(tid not in matched_txn_ids for tid in cand["transaction_ids"])
-                    ]
-                    if avail_cands:
-                        filtered_batch.append({"invoice": entry["invoice"], "candidates": avail_cands})
-                if not filtered_batch:
-                    continue
-                try:
-                    decisions = invoke_structured(
-                        llm,
-                        _MatchDecisionList,
-                        system_prompt,
-                        json.dumps(filtered_batch),
-                    )
-                    for item in decisions.decisions:
-                        _record_match_internal(
-                            item.invoice_id,
-                            item.transaction_ids,
-                            item.confidence,
-                            item.rationale,
-                            match_source="llm",
-                        )
-                except Exception as exc:
-                    report_warnings.append(f"LLM reconciliation fell back to deterministic scorer ({exc}).")
 
-        # Deterministic fallback for invoices still unmatched after LLM adjudication (or when llm is None)
+        # Stage 2: Batched LLM adjudication on remaining unmatched transactions and invoices
         remaining_invs = [i for i in readable_invoices if i.invoice_id not in matched_inv_ids]
         available_txns = [t for t in transactions if t.transaction_id not in matched_txn_ids]
 
-        # Precompute exact candidates across remaining invoices to detect competing claims
-        exact_by_inv: dict[str, list[MatchCandidate]] = {}
-        txn_claim_counts: dict[str, int] = {}
-        one_to_one_claim_counts: dict[str, int] = {}
-        for inv in remaining_invs:
-            cands = generate_candidates_for_invoice(
-                inv,
-                available_txns,
-                amount_tolerance=amount_tolerance,
-                date_window_days=date_window_days,
-                max_group_size=max_group_size,
-            )
-            exact = [c for c in cands if c.amount_diff <= amount_tolerance]
-            if exact:
-                exact_by_inv[inv.invoice_id] = exact
-                seen_tids = {tid for c in exact for tid in c.transaction_ids}
-                for tid in seen_tids:
-                    txn_claim_counts[tid] = txn_claim_counts.get(tid, 0) + 1
-                seen_one_to_one_tids = {
-                    tid
-                    for c in exact
-                    if c.match_type == "one_to_one"
-                    for tid in c.transaction_ids
-                }
-                for tid in seen_one_to_one_tids:
-                    one_to_one_claim_counts[tid] = one_to_one_claim_counts.get(tid, 0) + 1
-
-        # Process invoices with exact 1-to-1 candidates before many-to-one, then highest-scoring first
-        ordered_remaining = sorted(
-            [i for i in remaining_invs if i.invoice_id in exact_by_inv],
-            key=lambda i: (
-                exact_by_inv[i.invoice_id][0].match_type != "one_to_one",
-                -exact_by_inv[i.invoice_id][0].score,
-            ),
-        )
-
-        for inv in ordered_remaining:
-            if inv.invoice_id in matched_inv_ids:
-                continue
-            available = [t for t in transactions if t.transaction_id not in matched_txn_ids]
-            cands = generate_candidates_for_invoice(
-                inv,
-                available,
-                amount_tolerance=amount_tolerance,
-                date_window_days=date_window_days,
-                max_group_size=max_group_size,
-            )
-            exact_cands = [c for c in cands if c.amount_diff <= amount_tolerance]
-            if not exact_cands:
-                continue
-
-            top = exact_cands[0]
-            if not all(tid not in matched_txn_ids for tid in top.transaction_ids):
-                continue
-
-            if top.score >= 0.75:
-                _record_match_internal(
-                    inv.invoice_id,
-                    top.transaction_ids,
-                    "high" if top.score >= 0.85 else "medium",
-                    f"Matched by deterministic scorer ({top.reason}).",
-                    match_source="heuristic",
+        if remaining_invs and available_txns and llm is not None:
+            candidate_bundle: list[dict[str, object]] = []
+            for inv in remaining_invs:
+                cands = generate_candidates_for_invoice(
+                    inv,
+                    available_txns,
+                    amount_tolerance=amount_tolerance,
+                    date_window_days=date_window_days,
+                    max_group_size=max_group_size,
                 )
-                continue
+                if cands:
+                    candidate_bundle.append(
+                        {
+                            "invoice": {
+                                "invoice_id": inv.invoice_id,
+                                "filename": inv.filename,
+                                "invoice_number": inv.invoice_number,
+                                "vendor": inv.vendor,
+                                "invoice_date": str(inv.invoice_date) if inv.invoice_date else None,
+                                "due_date": str(inv.due_date) if inv.due_date else None,
+                                "total_amount": inv.total_amount,
+                                "currency": inv.currency,
+                            },
+                            "candidates": [
+                                {
+                                    **c.model_dump(),
+                                    "transactions": [
+                                        {
+                                            "transaction_id": tid,
+                                            "date": (
+                                                str(txn_by_id[tid].transaction_date)
+                                                if txn_by_id[tid].transaction_date
+                                                else None
+                                            ),
+                                            "description": txn_by_id[tid].description,
+                                            "amount": txn_by_id[tid].amount,
+                                            "currency": txn_by_id[tid].currency,
+                                            "exchange_rate": txn_by_id[tid].exchange_rate,
+                                            "original_amount": txn_by_id[tid].original_amount,
+                                            "original_currency": txn_by_id[tid].original_currency,
+                                            "reference": txn_by_id[tid].reference,
+                                        }
+                                        for tid in c.transaction_ids
+                                        if tid in txn_by_id
+                                    ],
+                                }
+                                for c in cands[:3]
+                            ],
+                        }
+                    )
 
-            exact_one_to_one = [c for c in exact_cands if c.match_type == "one_to_one"]
-            if top.match_type == "one_to_one":
-                tid = top.transaction_ids[0]
-                txn = txn_by_id[tid]
-                dt_score = _date_score([txn], inv, date_window_days)
-                if (
-                    len(exact_one_to_one) == 1
-                    and one_to_one_claim_counts.get(tid, 0) == 1
-                    and dt_score >= 0.35
-                ):
-                    _record_match_internal(
-                        inv.invoice_id,
-                        top.transaction_ids,
-                        "high" if top.score >= 0.80 else "medium",
-                        f"Matched by deterministic exact-amount fallback ({top.reason}).",
-                        match_source="heuristic",
-                    )
-                    continue
-                if (
-                    len(exact_one_to_one) > 1
-                    and top.score >= 0.65
-                    and (top.score - exact_one_to_one[1].score) >= 0.15
-                ):
-                    _record_match_internal(
-                        inv.invoice_id,
-                        top.transaction_ids,
-                        "medium",
-                        f"Matched by deterministic scorer over runner-up ({top.reason}).",
-                        match_source="heuristic",
-                    )
-                    continue
-            elif not exact_one_to_one:
-                # Cohesive exact many-to-one fallback when no 1-to-1 exact match exists
-                combo_txns = [txn_by_id[tid] for tid in top.transaction_ids]
-                uncontested = all(txn_claim_counts.get(tid, 0) == 1 for tid in top.transaction_ids)
-                dt_score = _date_score(combo_txns, inv, date_window_days)
-                txt_score = _text_similarity(combo_txns, inv)
-                same_day = (
-                    len({t.transaction_date for t in combo_txns if t.transaction_date is not None}) == 1
-                    and all(t.transaction_date is not None for t in combo_txns)
+            if candidate_bundle:
+                system_prompt = (
+                    "You are a meticulous financial reconciliation assistant. Review each invoice "
+                    "and its candidate bank transaction matches (1-to-1 or many-to-one, where "
+                    "multiple transactions sum to a single invoice). Candidate totals are already "
+                    "converted into the invoice currency when an exchange_rate was parsed from "
+                    "the transaction description. An exact amount match within tolerance on a "
+                    "plausible date is strong evidence of a match even when the bank description "
+                    "uses generic payment labels (e.g. PAG SERVICOS, DEBITO DIRETO, COMPRA CARTAO, "
+                    "TRF SEPA) or a trade/merchant name that differs from the legal vendor name on "
+                    "the invoice. Prefer exact 1-to-1 matches over many-to-one combinations whenever "
+                    "an individual transaction matches an invoice amount within tolerance. Return all "
+                    "confirmed matches where amounts align within tolerance, "
+                    "never reuse a transaction_id across invoices, and never force weak or "
+                    "conflicting matches."
                 )
-                same_desc = len({t.description.strip().lower() for t in combo_txns if t.description.strip()}) == 1
-                if uncontested and (
-                    top.score >= 0.65
-                    or (txt_score > 0 and dt_score >= 0.35)
-                    or ((same_day or same_desc) and dt_score >= 0.65)
-                ):
-                    _record_match_internal(
-                        inv.invoice_id,
-                        top.transaction_ids,
-                        "medium",
-                        f"Matched by deterministic many-to-one fallback ({top.reason}).",
-                        match_source="heuristic",
-                    )
+                for batch in _batch_candidate_bundle(candidate_bundle):
+                    # Filter out candidates whose transactions were already claimed by an earlier batch
+                    filtered_batch: list[dict[str, object]] = []
+                    for entry in batch:
+                        avail_cands = [
+                            cand
+                            for cand in entry["candidates"]  # type: ignore[index]
+                            if all(tid not in matched_txn_ids for tid in cand["transaction_ids"])
+                        ]
+                        if avail_cands:
+                            filtered_batch.append({"invoice": entry["invoice"], "candidates": avail_cands})
+                    if not filtered_batch:
+                        continue
+                    try:
+                        decisions = invoke_structured(
+                            llm,
+                            _MatchDecisionList,
+                            system_prompt,
+                            json.dumps(filtered_batch),
+                        )
+                        for item in decisions.decisions:
+                            _record_match_internal(
+                                item.invoice_id,
+                                item.transaction_ids,
+                                item.confidence,
+                                item.rationale,
+                                match_source="llm",
+                            )
+                    except Exception as exc:
+                        report_warnings.append(
+                            f"LLM reconciliation failed for remaining candidates ({exc})."
+                        )
 
     unmatched_txns = [t for t in transactions if t.transaction_id not in matched_txn_ids]
     unmatched_invs = [i for i in invoices if i.invoice_id not in matched_inv_ids]
