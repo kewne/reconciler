@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-import fitz  # PyMuPDF
+import pymupdf
 import pytesseract
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -45,7 +45,7 @@ class InvoiceExtractionSchema(BaseModel):
 
 def _extract_text_pymupdf(pdf_path: Path) -> str:
     """Extract selectable text from all pages of a PDF."""
-    doc = fitz.open(pdf_path)
+    doc = pymupdf.open(pdf_path)
     try:
         pages = [page.get_text("text") for page in doc]
         return "\n".join(pages).strip()
@@ -55,7 +55,7 @@ def _extract_text_pymupdf(pdf_path: Path) -> str:
 
 def _render_pdf_pages_to_png_bytes(pdf_path: Path, max_pages: int = 3, dpi: int = 200) -> list[bytes]:
     """Render up to `max_pages` of a PDF into PNG byte buffers."""
-    doc = fitz.open(pdf_path)
+    doc = pymupdf.open(pdf_path)
     try:
         images: list[bytes] = []
         for page_index in range(min(len(doc), max_pages)):

@@ -7,8 +7,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
 import pandas as pd
+import pymupdf
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
@@ -65,7 +65,7 @@ class FakeToolCallingLLM(BaseChatModel):
 
 
 def _make_text_pdf(path: Path, lines: list[str]) -> None:
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     y = 72
     for line in lines:
@@ -82,9 +82,9 @@ def _make_image_only_pdf(path: Path, text: str) -> None:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
-    page.insert_image(fitz.Rect(50, 50, 550, 220), stream=buf.getvalue())
+    page.insert_image(pymupdf.Rect(50, 50, 550, 220), stream=buf.getvalue())
     doc.save(path)
     doc.close()
 

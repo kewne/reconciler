@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 import shutil
 
-import fitz
+import pymupdf
 import pytest
 from typer.testing import CliRunner
 
@@ -71,7 +71,7 @@ def test_generated_pdf_handles_many_items_across_multiple_pages(tmp_path: Path) 
     )
 
     assert len(generated.items) == 35
-    with fitz.open(written_path) as doc:
+    with pymupdf.open(written_path) as doc:
         assert len(doc) >= 2
 
 
@@ -118,7 +118,7 @@ def test_generated_scanned_pdf_is_raster_only_and_multi_page(tmp_path: Path) -> 
 
     assert scan_opts.seed is None  # caller's ScanOptions object is not mutated
     assert written_path == out_file
-    with fitz.open(written_path) as doc:
+    with pymupdf.open(written_path) as doc:
         assert len(doc) >= 2
         for page in doc:
             assert page.get_text("text").strip() == ""
@@ -141,7 +141,7 @@ def test_generated_scanned_pdf_respects_seed_determinism(tmp_path: Path) -> None
         scan_opts=ScanOptions(dpi=150),
     )
 
-    with fitz.open(pdf_a) as doc_a, fitz.open(pdf_b) as doc_b:
+    with pymupdf.open(pdf_a) as doc_a, pymupdf.open(pdf_b) as doc_b:
         xref_a = doc_a[0].get_images()[0][0]
         xref_b = doc_b[0].get_images()[0][0]
         assert doc_a.extract_image(xref_a)["image"] == doc_b.extract_image(xref_b)["image"]
@@ -178,7 +178,7 @@ def test_generate_invoice_cli_scanned_flag(tmp_path: Path) -> None:
         ["--output", str(scanned_pdf), "--currency", "EUR", "--seed", "55", "--scanned"],
     )
     assert res_scanned.exit_code == 0, res_scanned.output
-    with fitz.open(scanned_pdf) as doc:
+    with pymupdf.open(scanned_pdf) as doc:
         assert doc[0].get_text("text").strip() == ""
         assert len(doc[0].get_images()) == 1
 
@@ -188,6 +188,6 @@ def test_generate_invoice_cli_scanned_flag(tmp_path: Path) -> None:
         ["--output", str(text_pdf), "--currency", "EUR", "--seed", "55", "--no-scanned"],
     )
     assert res_text.exit_code == 0, res_text.output
-    with fitz.open(text_pdf) as doc:
+    with pymupdf.open(text_pdf) as doc:
         assert doc[0].get_text("text").strip() != ""
         assert len(doc[0].get_images()) == 0

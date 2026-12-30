@@ -7,7 +7,7 @@ import random
 from datetime import date, timedelta
 from pathlib import Path
 
-import fitz  # PyMuPDF
+import pymupdf
 from PIL import Image, ImageChops, ImageEnhance
 from pydantic import BaseModel, Field
 
@@ -219,13 +219,13 @@ def _apply_scan_effects(image: Image.Image, scan_opts: ScanOptions, rng: random.
     return buf.getvalue()
 
 
-def _rasterize_as_scanned_pdf(source_doc: fitz.Document, scan_opts: ScanOptions) -> fitz.Document:
+def _rasterize_as_scanned_pdf(source_doc: pymupdf.Document, scan_opts: ScanOptions) -> pymupdf.Document:
     """Convert every page of `source_doc` into a raster-only scanned-style PDF."""
     rng = random.Random(scan_opts.seed)
-    raster_doc = fitz.open()
+    raster_doc = pymupdf.open()
     try:
         for source_page in source_doc:
-            pix = source_page.get_pixmap(dpi=scan_opts.dpi, colorspace=fitz.csRGB, alpha=False)
+            pix = source_page.get_pixmap(dpi=scan_opts.dpi, colorspace=pymupdf.csRGB, alpha=False)
             page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             jpeg_bytes = _apply_scan_effects(page_image, scan_opts, rng)
 
@@ -265,12 +265,12 @@ def render_invoice_pdf(
     light_bg = (0.95, 0.96, 0.98)
     border = (0.82, 0.85, 0.90)
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     try:
         page = doc.new_page(width=page_width, height=page_height)
 
         # Top accent bar
-        page.draw_rect(fitz.Rect(0, 0, page_width, 10), color=primary, fill=primary)
+        page.draw_rect(pymupdf.Rect(0, 0, page_width, 10), color=primary, fill=primary)
 
         # Vendor header (inserted first so text extraction sees vendor at the top)
         y = 52.0
@@ -323,7 +323,7 @@ def render_invoice_pdf(
         col_unit = content_right - 140
         col_total = content_right - 72
 
-        header_rect = fitz.Rect(margin, y, content_right, y + 24)
+        header_rect = pymupdf.Rect(margin, y, content_right, y + 24)
         page.draw_rect(header_rect, color=primary, fill=primary)
         header_text_y = y + 16
         page.insert_text((col_desc, header_text_y), "Description", fontsize=9.5, fontname="hebo", color=(1, 1, 1))
@@ -338,7 +338,7 @@ def render_invoice_pdf(
                 page = doc.new_page(width=page_width, height=page_height)
                 y = margin
 
-            row_rect = fitz.Rect(margin, y, content_right, y + row_height)
+            row_rect = pymupdf.Rect(margin, y, content_right, y + row_height)
             if idx % 2 == 1:
                 page.draw_rect(row_rect, color=light_bg, fill=light_bg)
             page.draw_line((margin, y + row_height), (content_right, y + row_height), color=border, width=0.5)
@@ -382,7 +382,7 @@ def render_invoice_pdf(
             color=dark,
         )
         y += 10
-        total_box = fitz.Rect(totals_x - 8, y, content_right, y + 28)
+        total_box = pymupdf.Rect(totals_x - 8, y, content_right, y + 28)
         page.draw_rect(total_box, color=primary, fill=light_bg, width=1.0)
         page.insert_text(
             (totals_x, y + 19),

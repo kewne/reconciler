@@ -4,7 +4,7 @@ A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) t
 
 ## Features
 - **Excel Bank Statement Extraction**: Reads `.xlsx` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
-- **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`fitz`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
+- **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`pymupdf`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
 - **1-to-1 and Many-to-One Reconciliation Agent**: Generates exact, near-amount, and subset-sum candidate matches (associating one or multiple bank transactions with a single invoice), then uses a LangChain `ChatOllama` model (with structured JSON fallback) to adjudicate matches and handle vendor/date variations.
 - **Console & Markdown Reporting**: Prints a rich summary table to the terminal and writes a detailed Markdown report (`reconciliation_report.md`) covering:
   1. Matched bank transactions and their corresponding invoice document(s)
