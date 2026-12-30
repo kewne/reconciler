@@ -1922,9 +1922,79 @@ def test_extract_invoice_cli_shows_unreadable_status(
     assert "Unreadable (missing date)" in result.output
 
 
+def test_reconcile_prefers_exact_one_to_one_over_many_to_one() -> None:
+    txns = [
+        BankTransaction(
+            transaction_id="TXN-001",
+            transaction_date=date(2023, 1, 7),
+            description="COMPRA CARTAO NORDIC LOGISTICS GROUP SA",
+            amount=64.00,
+            raw_amount=-64.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-002",
+            transaction_date=date(2023, 1, 7),
+            description="COMPRA CARTAO NORDIC LOGISTICS GROUP SA",
+            amount=6.00,
+            raw_amount=-6.00,
+            direction="debit",
+            currency="EUR",
+        ),
+        BankTransaction(
+            transaction_id="TXN-003",
+            transaction_date=date(2023, 1, 25),
+            description="COMPRA CARTAO NORDIC LOGISTICS GROUP SA",
+            amount=70.00,
+            raw_amount=-70.00,
+            direction="debit",
+            currency="EUR",
+        ),
+    ]
+    invoices = [
+        InvoiceDocument(
+            invoice_id="INV-001",
+            filename="invoice_1.pdf",
+            file_path="/tmp/invoice_1.pdf",
+            vendor="Nordic Logistics Group SA",
+            invoice_number="INV-2023-10001",
+            invoice_date=date(2022, 12, 20),
+            due_date=date(2023, 1, 19),
+            total_amount=64.00,
+            currency="EUR",
+        ),
+        InvoiceDocument(
+            invoice_id="INV-002",
+            filename="invoice_2.pdf",
+            file_path="/tmp/invoice_2.pdf",
+            vendor="Nordic Logistics Group SA",
+            invoice_number="INV-2023-10002",
+            invoice_date=date(2023, 1, 7),
+            due_date=date(2023, 2, 6),
+            total_amount=70.00,
+            currency="EUR",
+        ),
+    ]
 
+    cands_inv2 = generate_candidates_for_invoice(invoices[1], txns)
+    assert cands_inv2[0].match_type == "one_to_one"
+    assert cands_inv2[0].transaction_ids == ["TXN-003"]
 
+    report = reconcile(
+        transactions=txns,
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir="invoices/",
+        model_name="bonsai-2",
+        llm=None,
+    )
 
-
-
-
+    assert len(report.matches) == 2
+    assert [t.transaction_id for t in report.unmatched_transactions] == ["TXN-002"]
+    assert report.unmatched_invoices == []
+    by_inv = {m.invoice.invoice_id: m for m in report.matches}
+    assert by_inv["INV-001"].match_type == "one_to_one"
+    assert [t.transaction_id for t in by_inv["INV-001"].transactions] == ["TXN-001"]
+    assert by_inv["INV-002"].match_type == "one_to_one"
+    assert [t.transaction_id for t in by_inv["INV-002"].transactions] == ["TXN-003"]

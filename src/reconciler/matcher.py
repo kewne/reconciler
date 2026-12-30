@@ -295,8 +295,16 @@ def generate_candidates_for_invoice(
                 if found_for_size >= 5:
                     break
 
-    # Prioritize exact-amount candidates (and smallest diff) over approximate ones, then highest score
-    candidates.sort(key=lambda c: (c.amount_diff > amount_tolerance, round(c.amount_diff, 2), -c.score))
+    # Prioritize exact-amount candidates (and smallest diff) over approximate ones,
+    # preferring 1-to-1 matches over many-to-one combinations, then highest score
+    candidates.sort(
+        key=lambda c: (
+            c.amount_diff > amount_tolerance,
+            round(c.amount_diff, 2),
+            c.match_type != "one_to_one",
+            -c.score,
+        )
+    )
     return candidates[:8]
 
 
@@ -466,7 +474,9 @@ def reconcile(
                 "plausible date is strong evidence of a match even when the bank description "
                 "uses generic payment labels (e.g. PAG SERVICOS, DEBITO DIRETO, COMPRA CARTAO, "
                 "TRF SEPA) or a trade/merchant name that differs from the legal vendor name on "
-                "the invoice. Return all confirmed matches where amounts align within tolerance, "
+                "the invoice. Prefer exact 1-to-1 matches over many-to-one combinations whenever "
+                "an individual transaction matches an invoice amount within tolerance. Return all "
+                "confirmed matches where amounts align within tolerance, "
                 "never reuse a transaction_id across invoices, and never force weak or "
                 "conflicting matches."
             )
@@ -507,6 +517,7 @@ def reconcile(
         # Precompute exact candidates across remaining invoices to detect competing claims
         exact_by_inv: dict[str, list[MatchCandidate]] = {}
         txn_claim_counts: dict[str, int] = {}
+        one_to_one_claim_counts: dict[str, int] = {}
         for inv in remaining_invs:
             cands = generate_candidates_for_invoice(
                 inv,
@@ -521,12 +532,22 @@ def reconcile(
                 seen_tids = {tid for c in exact for tid in c.transaction_ids}
                 for tid in seen_tids:
                     txn_claim_counts[tid] = txn_claim_counts.get(tid, 0) + 1
+                seen_one_to_one_tids = {
+                    tid
+                    for c in exact
+                    if c.match_type == "one_to_one"
+                    for tid in c.transaction_ids
+                }
+                for tid in seen_one_to_one_tids:
+                    one_to_one_claim_counts[tid] = one_to_one_claim_counts.get(tid, 0) + 1
 
-        # Process highest-scoring invoices first
+        # Process invoices with exact 1-to-1 candidates before many-to-one, then highest-scoring first
         ordered_remaining = sorted(
             [i for i in remaining_invs if i.invoice_id in exact_by_inv],
-            key=lambda i: exact_by_inv[i.invoice_id][0].score,
-            reverse=True,
+            key=lambda i: (
+                exact_by_inv[i.invoice_id][0].match_type != "one_to_one",
+                -exact_by_inv[i.invoice_id][0].score,
+            ),
         )
 
         for inv in ordered_remaining:
@@ -564,7 +585,7 @@ def reconcile(
                 dt_score = _date_score([txn], inv, date_window_days)
                 if (
                     len(exact_one_to_one) == 1
-                    and txn_claim_counts.get(tid, 0) == 1
+                    and one_to_one_claim_counts.get(tid, 0) == 1
                     and dt_score >= 0.35
                 ):
                     _record_match_internal(

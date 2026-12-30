@@ -1,0 +1,18 @@
+{
+  "total_transactions": 3,
+  "total_invoices": 2,
+  "matched_transactions": 2,
+  "unmatched_transactions": 1,
+  "matched_invoices": 2,
+  "unmatched_invoices": 0,
+  "matches": [
+    {
+      "invoice": "invoice_1.pdf",
+      "match_type": "one_to_one"
+    },
+    {
+      "invoice": "invoice_2.pdf",
+      "match_type": "one_to_one"
+    }
+  ]
+}
