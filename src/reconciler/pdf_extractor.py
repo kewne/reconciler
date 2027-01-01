@@ -174,7 +174,30 @@ def extract_invoice_from_pdf(
     warnings: list[str] = []
     method: Literal["text", "ocr", "vision", "failed"] = "text"
 
-    text = _extract_text_pymupdf(pdf_path)
+    try:
+        text = _extract_text_pymupdf(pdf_path)
+    except Exception as exc:
+        method = "failed"
+        logger.debug(
+            "Failed to open %s as PDF (%s: %s); returning method='failed'.",
+            pdf_path.name,
+            type(exc).__name__,
+            exc,
+        )
+        warnings.append(f"{pdf_path.name}: Failed to open file as PDF ({exc}).")
+        return (
+            InvoiceDocument(
+                invoice_id=invoice_id,
+                filename=pdf_path.name,
+                file_path=str(pdf_path.resolve()),
+                extraction_method=method,
+                notes=f"Failed to open file as PDF: {exc}",
+                unreadable=True,
+                unreadable_reasons=["cannot open as PDF"],
+            ),
+            warnings,
+        )
+
     non_ws_len = len(re.sub(r"\s+", "", text))
     if non_ws_len < 30:
         logger.debug(
@@ -365,6 +388,26 @@ def extract_invoice_from_pdf(
     return doc, warnings
 
 
+def _is_hidden_path(path: Path, root: Path) -> bool:
+    """Return True if any segment of `path` relative to `root` starts with a dot."""
+    return any(part.startswith(".") for part in path.relative_to(root).parts)
+
+
+def _make_unsupported_invoice(file_path: Path, invoice_id: str) -> InvoiceDocument:
+    """Build an unreadable InvoiceDocument for a file type that cannot be reconciled."""
+    suffix = file_path.suffix.lower()
+    reason = f"unsupported file type ({suffix})" if suffix else "unsupported file type (no extension)"
+    return InvoiceDocument(
+        invoice_id=invoice_id,
+        filename=file_path.name,
+        file_path=str(file_path.resolve()),
+        extraction_method="unsupported",
+        notes=f"Unsupported file type for reconciliation: {file_path.name}",
+        unreadable=True,
+        unreadable_reasons=[reason],
+    )
+
+
 def extract_invoices_from_paths(
     invoice_paths: Sequence[str | Path],
     llm: BaseChatModel | None = None,
@@ -380,37 +423,47 @@ def extract_invoices_from_paths(
             raise FileNotFoundError(f"Invoice path not found: {path}")
 
     seen_paths: set[Path] = set()
-    pdf_files: list[Path] = []
+    discovered: list[tuple[Path, bool]] = []
     for path in paths:
         if path.is_file():
             resolved = path.resolve()
             if resolved not in seen_paths:
                 seen_paths.add(resolved)
-                pdf_files.append(path)
+                discovered.append((path, True))
         else:
             for p in path.rglob("*"):
-                if p.is_file() and p.suffix.lower() == ".pdf":
-                    resolved = p.resolve()
-                    if resolved not in seen_paths:
-                        seen_paths.add(resolved)
-                        pdf_files.append(p)
+                if not p.is_file() or _is_hidden_path(p, path):
+                    continue
+                resolved = p.resolve()
+                if resolved not in seen_paths:
+                    seen_paths.add(resolved)
+                    discovered.append((p, p.suffix.lower() == ".pdf"))
 
-    pdf_files.sort(key=lambda p: (p.name.lower(), str(p.resolve()).lower()))
-    if not pdf_files:
+    discovered.sort(key=lambda item: (item[0].name.lower(), str(item[0].resolve()).lower()))
+    total_extractable = sum(1 for _, is_extractable in discovered if is_extractable)
+
+    all_warnings: list[str] = []
+    if total_extractable == 0:
         if len(paths) == 1:
-            return [], [f"No PDF files found in directory: {paths[0]}"]
-        dir_list = ", ".join(str(p) for p in paths)
-        return [], [f"No PDF files found in directories: {dir_list}"]
+            all_warnings.append(f"No PDF files found in directory: {paths[0]}")
+        else:
+            dir_list = ", ".join(str(p) for p in paths)
+            all_warnings.append(f"No PDF files found in directories: {dir_list}")
 
     invoices: list[InvoiceDocument] = []
-    all_warnings: list[str] = []
-    total = len(pdf_files)
-    for idx, pdf_path in enumerate(pdf_files, start=1):
-        if on_file is not None:
-            on_file(pdf_path, idx, total)
-        doc, warnings = extract_invoice_from_pdf(pdf_path, f"INV-{idx:03d}", llm=llm)
-        invoices.append(doc)
-        all_warnings.extend(warnings)
+    extract_idx = 0
+    for idx, (file_path, is_extractable) in enumerate(discovered, start=1):
+        invoice_id = f"INV-{idx:03d}"
+        if is_extractable:
+            extract_idx += 1
+            if on_file is not None:
+                on_file(file_path, extract_idx, total_extractable)
+            doc, warnings = extract_invoice_from_pdf(file_path, invoice_id, llm=llm)
+            invoices.append(doc)
+            all_warnings.extend(warnings)
+        else:
+            logger.info("Skipping unsupported file in directory scan: %s", file_path)
+            invoices.append(_make_unsupported_invoice(file_path, invoice_id))
 
     return invoices, all_warnings
 

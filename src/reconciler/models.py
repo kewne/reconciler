@@ -50,7 +50,7 @@ class InvoiceDocument(BaseModel):
     due_date: date | None = Field(default=None, description="Payment due date")
     total_amount: float | None = Field(default=None, description="Total amount due on the invoice")
     currency: str | None = Field(default=None, description="3-letter currency code if known")
-    extraction_method: Literal["text", "ocr", "vision", "failed"] = Field(
+    extraction_method: Literal["text", "ocr", "vision", "failed", "unsupported"] = Field(
         default="text",
         description="How text was extracted from the PDF",
     )
@@ -66,6 +66,15 @@ class InvoiceDocument(BaseModel):
 
     @model_validator(mode="after")
     def _evaluate_readability(self) -> InvoiceDocument:
+        if self.extraction_method == "unsupported":
+            self.unreadable = True
+            if not self.unreadable_reasons:
+                self.unreadable_reasons = ["unsupported file type"]
+            return self
+        if self.extraction_method == "failed" and self.unreadable_reasons:
+            self.unreadable = True
+            return self
+
         reasons: list[str] = []
         has_description = self.extraction_method != "failed" and any(
             bool(val and val.strip()) for val in (self.vendor, self.invoice_number, self.notes)

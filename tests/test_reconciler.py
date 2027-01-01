@@ -1583,8 +1583,8 @@ def test_extract_invoices_from_paths_files_directories_and_dedup(tmp_path: Path)
     inv_dir = tmp_path / "dir_a"
     inv_dir.mkdir()
     dir_pdf = inv_dir / "from_dir.pdf"
-    ignored_in_dir = inv_dir / "notes.txt"
-    ignored_in_dir.write_text("not a pdf", encoding="utf-8")
+    unsupported_in_dir = inv_dir / "notes.txt"
+    unsupported_in_dir.write_text("not a pdf", encoding="utf-8")
 
     standalone_pdf = tmp_path / "standalone.pdf"
     no_ext_pdf = tmp_path / "receipt_without_extension"
@@ -1608,18 +1608,116 @@ def test_extract_invoices_from_paths_files_directories_and_dedup(tmp_path: Path)
         llm=None,
     )
     assert warnings == []
-    assert [inv.invoice_id for inv in invoices] == ["INV-001", "INV-002", "INV-003"]
-    assert {inv.filename for inv in invoices} == {
+    assert [inv.invoice_id for inv in invoices] == ["INV-001", "INV-002", "INV-003", "INV-004"]
+    by_name = {inv.filename: inv for inv in invoices}
+    assert set(by_name) == {
         "from_dir.pdf",
+        "notes.txt",
         "standalone.pdf",
         "receipt_without_extension",
     }
+    assert by_name["notes.txt"].unreadable is True
+    assert by_name["notes.txt"].extraction_method == "unsupported"
+    assert by_name["notes.txt"].unreadable_reasons == ["unsupported file type (.txt)"]
+    assert by_name["receipt_without_extension"].unreadable is False
 
     with pytest.raises(FileNotFoundError):
         extract_invoices_from_paths([standalone_pdf, tmp_path / "missing.pdf"], llm=None)
 
     with pytest.raises(ValueError):
         extract_invoices_from_paths([], llm=None)
+
+
+def test_extract_invoices_reports_unsupported_and_ignores_hidden_files(tmp_path: Path) -> None:
+    from rich.console import Console
+
+    # Place the scanned directory inside a hidden parent to verify only paths relative to root are filtered
+    inv_dir = tmp_path / ".worktree_like" / "invoices"
+    inv_dir.mkdir(parents=True)
+    valid_pdf = inv_dir / "valid.pdf"
+    _make_text_pdf(
+        valid_pdf,
+        ["Acme Corp", "Invoice Number: INV-301", "Invoice Date: 2026-04-05", "Total Amount: 150.00 EUR"],
+    )
+    (inv_dir / "notes.txt").write_text("plain text", encoding="utf-8")
+    (inv_dir / "README").write_text("no extension", encoding="utf-8")
+    (inv_dir / ".DS_Store").write_bytes(b"\x00\x01")
+    hidden_subdir = inv_dir / ".hidden"
+    hidden_subdir.mkdir()
+    (hidden_subdir / "secret.txt").write_text("ignored", encoding="utf-8")
+    _make_text_pdf(
+        hidden_subdir / "hidden.pdf",
+        ["Hidden Vendor", "Invoice Number: INV-999", "Invoice Date: 2026-04-05", "Total Amount: 99.00 EUR"],
+    )
+
+    seen_on_file: list[tuple[str, int, int]] = []
+    invoices, warnings = extract_invoices_from_directory(
+        inv_dir,
+        llm=None,
+        on_file=lambda p, idx, total: seen_on_file.append((p.name, idx, total)),
+    )
+
+    assert warnings == []
+    assert seen_on_file == [("valid.pdf", 1, 1)]
+    by_name = {inv.filename: inv for inv in invoices}
+    assert set(by_name) == {"valid.pdf", "notes.txt", "README"}
+    assert by_name["valid.pdf"].unreadable is False
+    assert by_name["notes.txt"].unreadable is True
+    assert by_name["notes.txt"].extraction_method == "unsupported"
+    assert by_name["notes.txt"].unreadable_reasons == ["unsupported file type (.txt)"]
+    assert by_name["README"].unreadable is True
+    assert by_name["README"].extraction_method == "unsupported"
+    assert by_name["README"].unreadable_reasons == ["unsupported file type (no extension)"]
+
+    report = reconcile(
+        transactions=[],
+        invoices=invoices,
+        bank_statement_path="statement.xlsx",
+        invoices_dir=str(inv_dir),
+        model_name="bonsai-2",
+        llm=None,
+    )
+    md = render_markdown_report(report)
+    assert "- **Unreadable Invoice Documents**: 2" in md
+    assert "| unsupported | Unreadable (unsupported file type (.txt)) |" in md
+    assert "| unsupported | Unreadable (unsupported file type (no extension)) |" in md
+    assert any("notes.txt" in w and "unsupported file type (.txt)" in w for w in report.warnings)
+
+    console = Console(record=True, width=160)
+    print_console_report(report, console=console)
+    console_text = console.export_text()
+    assert "2 unreadable" in console_text
+    assert "unsupported file type (.txt)" in console_text
+
+
+def test_extract_invoices_directory_with_only_unsupported_files(tmp_path: Path) -> None:
+    inv_dir = tmp_path / "only_images"
+    inv_dir.mkdir()
+    (inv_dir / "receipt.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    invoices, warnings = extract_invoices_from_directory(inv_dir, llm=None)
+
+    assert len(invoices) == 1
+    assert invoices[0].filename == "receipt.png"
+    assert invoices[0].extraction_method == "unsupported"
+    assert invoices[0].unreadable is True
+    assert invoices[0].unreadable_reasons == ["unsupported file type (.png)"]
+    assert any("No PDF files found in directory:" in w for w in warnings)
+
+
+def test_extract_invoices_handles_corrupt_pdf_as_unreadable(tmp_path: Path) -> None:
+    inv_dir = tmp_path / "corrupt_dir"
+    inv_dir.mkdir()
+    (inv_dir / "broken.pdf").write_bytes(b"not actually a valid pdf")
+
+    invoices, warnings = extract_invoices_from_directory(inv_dir, llm=None)
+
+    assert len(invoices) == 1
+    assert invoices[0].filename == "broken.pdf"
+    assert invoices[0].extraction_method == "failed"
+    assert invoices[0].unreadable is True
+    assert invoices[0].unreadable_reasons == ["cannot open as PDF"]
+    assert any("broken.pdf" in w and "Failed to open file as PDF" in w for w in warnings)
 
 
 def test_cli_reconcile_regular_files_and_mixed_paths(
