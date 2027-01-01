@@ -26,6 +26,7 @@ from reconciler.reporter import (
     print_invoice_table,
     print_transactions_table,
     write_markdown_report,
+    write_xlsx_report,
 )
 
 app = typer.Typer(
@@ -96,6 +97,7 @@ def run_reconciliation(
     model: str = "bonsai-2",
     base_url: str = "http://localhost:11434",
     output: Path = Path("reconciliation_report.md"),
+    output_xlsx: Path | None = None,
     amount_tolerance: float = 0.01,
     date_window_days: int = 14,
     max_group_size: int = 5,
@@ -142,7 +144,15 @@ def run_reconciliation(
         )
 
         written_path = write_markdown_report(report, output)
-        print_console_report(report, output_path=written_path, console=out)
+        written_xlsx_path = (
+            write_xlsx_report(report, output_xlsx) if output_xlsx is not None else None
+        )
+        print_console_report(
+            report,
+            output_path=written_path,
+            xlsx_output_path=written_xlsx_path,
+            console=out,
+        )
         return written_path
 
 
@@ -304,6 +314,13 @@ def main(
         Path,
         typer.Option("--output", "-o", help="Output path for the Markdown reconciliation report"),
     ] = Path("reconciliation_report.md"),
+    output_xlsx: Annotated[
+        Path | None,
+        typer.Option(
+            "--output-xlsx",
+            help="Optional output path for the annotated Excel (.xlsx) reconciliation workbook",
+        ),
+    ] = None,
     amount_tolerance: Annotated[
         float,
         typer.Option("--amount-tolerance", help="Maximum allowed amount difference for matching"),
@@ -334,6 +351,7 @@ def main(
         invoices_dir=invoices_paths,
         base_url=base_url,
         output=output,
+        output_xlsx=output_xlsx,
         amount_tolerance=amount_tolerance,
         date_window_days=date_window_days,
         max_group_size=max_group_size,

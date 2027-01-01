@@ -6,7 +6,7 @@ A Python CLI agent built with **LangChain** and **Ollama** (model: `bonsai-2`) t
 - **Excel Bank Statement Extraction**: Reads `.xlsx` files, automatically detects header rows, and uses Ollama + structured parsing to normalize transactions (handling signed `Amount` or separate `Debit`/`Credit` columns).
 - **PDF Invoice Extraction (Text + OCR/Vision Fallback)**: Extracts text from PDFs via PyMuPDF (`pymupdf`). For scanned/image-only PDFs, falls back to Tesseract OCR (`pytesseract`) if available, or Ollama vision.
 - **Two-Stage 1-to-1 and Many-to-One Reconciliation**: First runs a deterministic 1-to-1 heuristic matcher (matching on exact amount first and breaking ties with a combined date + description score), then passes remaining unmatched transactions and invoices with precomputed candidates (including ties, near-amount, and many-to-one subset-sum matches) to a LangChain `ChatOllama` model for batched adjudication.
-- **Console & Markdown Reporting**: Prints a rich summary table to the terminal and writes a detailed Markdown report (`reconciliation_report.md`) covering:
+- **Console, Markdown & Excel Reporting**: Prints a rich summary table to the terminal, writes a detailed Markdown report (`reconciliation_report.md`), and optionally writes an annotated copy of the statement `.xlsx` workbook (`--output-xlsx`) with a `Matched Invoice` column, light-red highlighting on unmatched transaction rows, and a separate `Unmatched Invoices` worksheet covering:
   1. Matched bank transactions and their corresponding invoice document(s)
   2. Unmatched bank transactions
   3. Unmatched invoice documents
@@ -93,6 +93,7 @@ Creates realistic random invoice PDFs (supports `--output`/`-o`, `--count`/`-n`,
 ### Options
 - `--base-url TEXT` / `OLLAMA_BASE_URL` env var: Ollama server URL (default: `http://localhost:11434`)
 - `--output PATH`: Output Markdown report path (default: `reconciliation_report.md`)
+- `--output-xlsx PATH`: Optional output path for an annotated copy of the Excel bank statement (`.xlsx`) with a `Matched Invoice` column, light-red unmatched transaction rows, and an `Unmatched Invoices` worksheet
 - `--amount-tolerance FLOAT`: Allowed amount difference for matching (default: `0.01`)
 - `--date-window-days INT`: Preferred date window in days between invoice and bank transaction (default: `14`)
 - `--max-group-size INT`: Maximum number of transactions combined in a many-to-one match (default: `5`)

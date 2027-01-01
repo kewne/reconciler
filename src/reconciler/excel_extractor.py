@@ -334,7 +334,8 @@ def extract_bank_transactions(
             warnings.append(f"Sheet '{sheet_name}': could not identify an amount/debit/credit column; skipped.")
             continue
 
-        for _, row in df.iterrows():
+        header_row_1based = header_idx + 1
+        for row_idx, row in df.iterrows():
             raw_dict: dict[str, Any] = {
                 str(k): (None if pd.isna(v) else v) for k, v in row.to_dict().items()
             }
@@ -402,6 +403,9 @@ def extract_bank_transactions(
                     original_amount=original_amount,
                     original_currency=original_currency,
                     reference=str(ref_val).strip() if ref_val is not None else None,
+                    source_sheet=sheet_name,
+                    source_header_row=header_row_1based,
+                    source_row=header_row_1based + 1 + int(row_idx),
                     raw_row=raw_dict,
                 )
             )

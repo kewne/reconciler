@@ -30,6 +30,7 @@ from reconciler.reporter import (
     print_console_report,
     render_markdown_report,
     write_markdown_report,
+    write_xlsx_report,
 )
 
 
@@ -2467,4 +2468,240 @@ def test_reconcile_skips_llm_when_heuristic_matches_all_invoices() -> None:
     assert fake_llm._idx == 0
     assert len(report.matches) == 1
     assert report.matches[0].match_source == "heuristic"
+
+
+def test_write_xlsx_report_copies_statement_colors_unmatched_and_lists_unmatched_invoices(
+    tmp_path: Path,
+) -> None:
+    import openpyxl
+    from openpyxl.styles import Font
+
+    from reconciler.models import ReconciliationReport, TransactionMatch
+
+    statement_path = tmp_path / "statement.xlsx"
+    wb_in = openpyxl.Workbook()
+    ws_in = wb_in.active
+    ws_in.title = "Movimentos"
+    ws_in.append(["Acme Bank Statement"])
+    ws_in.append(["Account: 123456"])
+    ws_in.append(["Posting Date", "Description", "Debit", "Credit"])
+    for col in range(1, 5):
+        ws_in.cell(row=3, column=col).font = Font(bold=True)
+    ws_in.append(["2026-01-10", "ACH Acme Cloud", 100.00, None])  # row 4
+    ws_in.append([None, None, None, None])  # row 5 (blank)
+    ws_in.append(["2026-01-11", "Split Payment Part 1", 60.00, None])  # row 6
+    ws_in.append(["2026-01-12", "Split Payment Part 2", 40.00, None])  # row 7
+    ws_in.append(["2026-01-15", "Unmatched Coffee", 12.50, None])  # row 8
+    ws_in.append(["", "Total", 212.50, 0.00])  # row 9 (skipped summary row)
+    wb_in.save(statement_path)
+
+    txns, warnings = extract_bank_transactions(statement_path, llm=None, default_currency="EUR")
+    assert warnings == []
+    assert [(t.source_sheet, t.source_header_row, t.source_row) for t in txns] == [
+        ("Movimentos", 3, 4),
+        ("Movimentos", 3, 6),
+        ("Movimentos", 3, 7),
+        ("Movimentos", 3, 8),
+    ]
+
+    inv_matched_1 = InvoiceDocument(
+        invoice_id="INV-001",
+        filename="invoice.pdf",
+        file_path="/data/q1/invoice.pdf",
+        invoice_number="INV-101",
+        vendor="Acme Cloud",
+        invoice_date=date(2026, 1, 9),
+        total_amount=100.00,
+        currency="EUR",
+    )
+    inv_matched_2 = InvoiceDocument(
+        invoice_id="INV-002",
+        filename="beta.pdf",
+        file_path="/data/q1/beta.pdf",
+        invoice_number="INV-102",
+        vendor="Beta Split",
+        invoice_date=date(2026, 1, 10),
+        total_amount=100.00,
+        currency="EUR",
+    )
+    inv_unmatched = InvoiceDocument(
+        invoice_id="INV-003",
+        filename="invoice.pdf",
+        file_path="/data/q2/invoice.pdf",
+        invoice_number="INV-103",
+        vendor="Unused Vendor",
+        invoice_date=date(2026, 1, 20),
+        total_amount=350.00,
+        currency="EUR",
+    )
+    inv_unreadable = InvoiceDocument(
+        invoice_id="INV-004",
+        filename="broken.pdf",
+        file_path="/data/q2/broken.pdf",
+        vendor="Broken Vendor",
+        invoice_date=None,
+        total_amount=50.00,
+        currency="EUR",
+    )
+
+    report = ReconciliationReport(
+        bank_statement_path=str(statement_path),
+        invoices_dirs=["/data/q1", "/data/q2"],
+        model_name="bonsai-2",
+        transactions=txns,
+        invoices=[inv_matched_1, inv_matched_2, inv_unmatched, inv_unreadable],
+        matches=[
+            TransactionMatch(
+                transactions=[txns[0]],
+                invoice=inv_matched_1,
+                match_type="one_to_one",
+            ),
+            TransactionMatch(
+                transactions=[txns[1], txns[2]],
+                invoice=inv_matched_2,
+                match_type="many_to_one",
+            ),
+        ],
+        unmatched_transactions=[txns[3]],
+        unmatched_invoices=[inv_unmatched, inv_unreadable],
+    )
+
+    out_xlsx = tmp_path / "nested" / "reconciled.xlsx"
+    written = write_xlsx_report(report, out_xlsx)
+    assert written == out_xlsx
+    assert out_xlsx.is_file()
+
+    # Overwriting an existing file should succeed cleanly
+    out_xlsx.write_text("stale content", encoding="utf-8")
+    write_xlsx_report(report, out_xlsx)
+
+    wb_out = openpyxl.load_workbook(out_xlsx)
+    assert wb_out.sheetnames == ["Movimentos", "Unmatched Invoices"]
+
+    ws_out = wb_out["Movimentos"]
+    # Original preamble, data, and Total row preserved
+    assert ws_out.cell(row=1, column=1).value == "Acme Bank Statement"
+    assert ws_out.cell(row=3, column=5).value == "Matched Invoice"
+    assert ws_out.cell(row=3, column=5).font.bold is True
+    assert ws_out.cell(row=4, column=5).value == "q1/invoice.pdf"
+    assert ws_out.cell(row=6, column=5).value == "beta.pdf"
+    assert ws_out.cell(row=7, column=5).value == "beta.pdf"
+    assert ws_out.cell(row=8, column=5).value is None
+    assert ws_out.cell(row=9, column=2).value == "Total"
+
+    # Unmatched transaction row (row 8) is highlighted light red across columns 1..5
+    for col in range(1, 6):
+        fill = ws_out.cell(row=8, column=col).fill
+        assert fill.fill_type == "solid"
+        assert fill.start_color.rgb.endswith("FFC7CE")
+
+    # Preamble, header, matched rows, and Total row are not filled with light red
+    for row_num in (1, 3, 4, 6, 7, 9):
+        for col in range(1, 6):
+            fill = ws_out.cell(row=row_num, column=col).fill
+            assert not (fill.fill_type == "solid" and fill.start_color.rgb.endswith("FFC7CE"))
+
+    unmatched_ws = wb_out["Unmatched Invoices"]
+    rows = list(unmatched_ws.iter_rows(values_only=True))
+    assert rows[0] == (
+        "Filename",
+        "Invoice #",
+        "Vendor",
+        "Invoice Date",
+        "Total Amount",
+        "Currency",
+        "Status",
+    )
+    assert rows[1] == (
+        "q2/invoice.pdf",
+        "INV-103",
+        "Unused Vendor",
+        "2026-01-20",
+        350.0,
+        "EUR",
+        "Unmatched",
+    )
+    assert rows[2] == (
+        "broken.pdf",
+        None,
+        "Broken Vendor",
+        None,
+        50.0,
+        "EUR",
+        "Unreadable (missing date)",
+    )
+
+
+def test_cli_reconcile_output_xlsx_create_and_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import openpyxl
+
+    excel_path = tmp_path / "statement.xlsx"
+    pd.DataFrame(
+        [
+            {"Date": "2026-03-10", "Description": "Acme Cloud", "Amount": -125.00},
+            {"Date": "2026-03-12", "Description": "Unmatched Lunch", "Amount": -18.00},
+        ]
+    ).to_excel(excel_path, index=False)
+
+    inv_dir = tmp_path / "invoices"
+    inv_dir.mkdir()
+    _make_text_pdf(
+        inv_dir / "acme.pdf",
+        ["Acme Cloud", "Invoice Number: INV-1", "Invoice Date: 2026-03-09", "Total Amount: $125.00"],
+    )
+    _make_text_pdf(
+        inv_dir / "unused.pdf",
+        ["Unused Co", "Invoice Number: INV-2", "Invoice Date: 2026-03-11", "Total Amount: $999.00"],
+    )
+
+    monkeypatch.setattr("reconciler.cli.create_ollama_llm", lambda **kwargs: None)
+    report_path = tmp_path / "report.md"
+    xlsx_path = tmp_path / "out" / "annotated.xlsx"
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            str(excel_path),
+            str(inv_dir),
+            "--output",
+            str(report_path),
+            "--output-xlsx",
+            str(xlsx_path),
+            "--no-auto-start-ollama",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert xlsx_path.is_file()
+    assert "Excel report written to:" in result.output
+
+    # Re-run to verify existing xlsx is overwritten
+    result_overwrite = runner.invoke(
+        app,
+        [
+            str(excel_path),
+            str(inv_dir),
+            "--output",
+            str(report_path),
+            "--output-xlsx",
+            str(xlsx_path),
+            "--no-auto-start-ollama",
+        ],
+    )
+    assert result_overwrite.exit_code == 0, result_overwrite.output
+
+    wb = openpyxl.load_workbook(xlsx_path)
+    assert "Unmatched Invoices" in wb.sheetnames
+    stmt_ws = wb[wb.sheetnames[0]]
+    assert stmt_ws.cell(row=1, column=4).value == "Matched Invoice"
+    assert stmt_ws.cell(row=2, column=4).value == "acme.pdf"
+    assert stmt_ws.cell(row=3, column=4).value is None
+    assert stmt_ws.cell(row=3, column=1).fill.start_color.rgb.endswith("FFC7CE")
+
+    unmatched_rows = list(wb["Unmatched Invoices"].iter_rows(values_only=True))
+    assert len(unmatched_rows) == 2
+    assert unmatched_rows[1][0] == "unused.pdf"
+
 

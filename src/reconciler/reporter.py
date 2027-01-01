@@ -1,14 +1,22 @@
-"""Console and Markdown report generation for reconciliation results."""
+"""Console, Markdown, and Excel report generation for reconciliation results."""
 
 from __future__ import annotations
 
+from copy import copy
 from pathlib import Path
 
+import openpyxl
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
 from reconciler.models import BankTransaction, InvoiceDocument, ReconciliationReport, TransactionMatch
+
+_UNMATCHED_ROW_FILL = PatternFill(fill_type="solid", start_color="FFC7CE", end_color="FFC7CE")
+_MATCHED_COLUMN_HEADER = "Matched Invoice"
+_UNMATCHED_INVOICES_SHEET = "Unmatched Invoices"
 
 
 def _format_amount(amount: float | None, currency: str | None) -> str:
@@ -292,9 +300,125 @@ def write_markdown_report(report: ReconciliationReport, output_path: str | Path)
     return path
 
 
+def _unique_sheet_name(existing_names: list[str], base_name: str) -> str:
+    """Return `base_name` or a numbered variant that does not collide with `existing_names`."""
+    if base_name not in existing_names:
+        return base_name
+    suffix = 2
+    while True:
+        candidate = f"{base_name} ({suffix})"
+        if candidate not in existing_names:
+            return candidate
+        suffix += 1
+
+
+def write_xlsx_report(report: ReconciliationReport, output_path: str | Path) -> Path:
+    """Write an annotated copy of the statement workbook with matched files, light-red unmatched rows, and an Unmatched Invoices sheet."""
+    statement_path = Path(report.bank_statement_path)
+    if not statement_path.exists():
+        raise FileNotFoundError(f"Bank statement file not found: {statement_path}")
+
+    wb = openpyxl.load_workbook(statement_path)
+    display_names = _invoice_display_names(report.invoices)
+    match_by_txn_id: dict[str, TransactionMatch] = {
+        txn.transaction_id: m for m in report.matches for txn in m.transactions
+    }
+    unmatched_txn_ids: set[str] = {txn.transaction_id for txn in report.unmatched_transactions}
+
+    txns_by_sheet: dict[str, list[BankTransaction]] = {}
+    for txn in report.transactions:
+        if txn.source_sheet and txn.source_row is not None and txn.source_sheet in wb.sheetnames:
+            txns_by_sheet.setdefault(txn.source_sheet, []).append(txn)
+
+    for sheet_name, sheet_txns in txns_by_sheet.items():
+        ws = wb[sheet_name]
+        header_row = next(
+            (txn.source_header_row for txn in sheet_txns if txn.source_header_row is not None),
+            1,
+        )
+        relevant_rows = [header_row] + [
+            txn.source_row for txn in sheet_txns if txn.source_row is not None
+        ]
+        non_empty_cols = [
+            col
+            for row_num in relevant_rows
+            for col in range(1, ws.max_column + 1)
+            if ws.cell(row=row_num, column=col).value is not None
+        ]
+        first_col = min(non_empty_cols) if non_empty_cols else 1
+        last_col = max(non_empty_cols) if non_empty_cols else ws.max_column
+        match_col = last_col + 1
+
+        header_cell = ws.cell(row=header_row, column=match_col, value=_MATCHED_COLUMN_HEADER)
+        prev_header = ws.cell(row=header_row, column=last_col)
+        if prev_header.has_style:
+            header_cell.font = copy(prev_header.font)
+            header_cell.fill = copy(prev_header.fill)
+            header_cell.border = copy(prev_header.border)
+            header_cell.alignment = copy(prev_header.alignment)
+
+        max_match_len = len(_MATCHED_COLUMN_HEADER)
+        for txn in sheet_txns:
+            assert txn.source_row is not None
+            row_num = txn.source_row
+            match = match_by_txn_id.get(txn.transaction_id)
+            if match is not None:
+                matched_name = display_names.get(match.invoice.invoice_id, match.invoice.filename)
+                ws.cell(row=row_num, column=match_col, value=matched_name)
+                max_match_len = max(max_match_len, len(matched_name))
+            elif txn.transaction_id in unmatched_txn_ids:
+                for col in range(first_col, match_col + 1):
+                    ws.cell(row=row_num, column=col).fill = copy(_UNMATCHED_ROW_FILL)
+
+        ws.column_dimensions[get_column_letter(match_col)].width = min(max_match_len + 4, 60)
+
+    unmatched_sheet_name = _unique_sheet_name(wb.sheetnames, _UNMATCHED_INVOICES_SHEET)
+    unmatched_ws = wb.create_sheet(title=unmatched_sheet_name)
+    unmatched_headers = [
+        "Filename",
+        "Invoice #",
+        "Vendor",
+        "Invoice Date",
+        "Total Amount",
+        "Currency",
+        "Status",
+    ]
+    unmatched_ws.append(unmatched_headers)
+    bold_font = Font(bold=True)
+    for col in range(1, len(unmatched_headers) + 1):
+        unmatched_ws.cell(row=1, column=col).font = bold_font
+
+    for inv in report.unmatched_invoices:
+        unmatched_ws.append(
+            [
+                display_names.get(inv.invoice_id, inv.filename),
+                inv.invoice_number or "",
+                inv.vendor or "",
+                inv.invoice_date.isoformat() if inv.invoice_date else "",
+                inv.total_amount,
+                inv.currency or "",
+                _format_unmatched_invoice_status(inv),
+            ]
+        )
+
+    for col_idx, header in enumerate(unmatched_headers, start=1):
+        max_len = len(header)
+        for row_idx in range(2, unmatched_ws.max_row + 1):
+            val = unmatched_ws.cell(row=row_idx, column=col_idx).value
+            if val is not None:
+                max_len = max(max_len, len(str(val)))
+        unmatched_ws.column_dimensions[get_column_letter(col_idx)].width = min(max_len + 4, 60)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_path)
+    return out_path
+
+
 def print_console_report(
     report: ReconciliationReport,
     output_path: Path | None = None,
+    xlsx_output_path: Path | None = None,
     console: Console | None = None,
 ) -> None:
     """Display a rich summary of the reconciliation results in the terminal."""
@@ -383,3 +507,5 @@ def print_console_report(
 
     if output_path is not None:
         out.print(f"\n[bold green]Markdown report written to:[/bold green] {output_path}")
+    if xlsx_output_path is not None:
+        out.print(f"[bold green]Excel report written to:[/bold green] {xlsx_output_path}")

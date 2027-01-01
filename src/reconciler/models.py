@@ -35,6 +35,9 @@ class BankTransaction(BaseModel):
         description="Original 3-letter foreign currency code parsed from the description, if present",
     )
     reference: str | None = Field(default=None, description="Reference or check number if present")
+    source_sheet: str | None = Field(default=None, description="Excel worksheet name where this transaction originated")
+    source_header_row: int | None = Field(default=None, description="1-based Excel row index of the header row")
+    source_row: int | None = Field(default=None, description="1-based Excel row index of this transaction")
     raw_row: dict[str, Any] = Field(default_factory=dict, description="Original Excel row values")
 
 
