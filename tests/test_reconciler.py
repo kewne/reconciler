@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import io
+import shutil
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,6 @@ import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from PIL import Image, ImageDraw
 from typer.testing import CliRunner
 
 from reconciler.cli import app, extract_invoice_app, extract_statement_app
@@ -77,15 +76,19 @@ def _make_text_pdf(path: Path, lines: list[str]) -> None:
 
 
 def _make_image_only_pdf(path: Path, text: str) -> None:
-    img = Image.new("RGB", (600, 200), color="white")
-    draw = ImageDraw.Draw(img)
-    draw.text((20, 40), text, fill="black")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    src = pymupdf.open()
+    src_page = src.new_page()
+    y = 72
+    for line in text.splitlines():
+        src_page.insert_text((72, y), line, fontname="helv", fontsize=16)
+        y += 26
+    png_bytes = src_page.get_pixmap(dpi=200).tobytes("png")
+    page_rect = src_page.rect
+    src.close()
 
     doc = pymupdf.open()
-    page = doc.new_page()
-    page.insert_image(pymupdf.Rect(50, 50, 550, 220), stream=buf.getvalue())
+    page = doc.new_page(width=page_rect.width, height=page_rect.height)
+    page.insert_image(page.rect, stream=png_bytes)
     doc.save(path)
     doc.close()
 
@@ -133,31 +136,35 @@ def test_extract_invoices_text_and_scanned_fallback(tmp_path: Path) -> None:
         "Gamma Logistics\nInvoice # INV-2002\nInvoice Date: 2026-01-08\nTotal Due: $300.00",
     )
 
-    # Fake LLM handles vision transcription + structured JSON fallback
-    fake_llm = FakeToolCallingLLM(
-        responses=[
-            # Text PDF structured JSON fallback
-            AIMessage(
-                content=(
-                    '{"invoice_number": "INV-1001", "vendor": "Acme Cloud Inc.", '
-                    '"invoice_date": "2026-01-05", "due_date": null, "total_amount": 1250.0, '
-                    '"currency": "USD", "notes": "Cloud hosting"}'
-                )
-            ),
+    # Fake LLM handles vision transcription (when Tesseract is absent) + structured JSON fallback
+    responses = [
+        # Text PDF structured JSON fallback
+        AIMessage(
+            content=(
+                '{"invoice_number": "INV-1001", "vendor": "Acme Cloud Inc.", '
+                '"invoice_date": "2026-01-05", "due_date": null, "total_amount": 1250.0, '
+                '"currency": "USD", "notes": "Cloud hosting"}'
+            )
+        ),
+    ]
+    if shutil.which("tesseract") is None:
+        responses.append(
             # Scanned PDF vision transcription
             AIMessage(
                 content="Gamma Logistics\nInvoice Number: INV-2002\nInvoice Date: 2026-01-08\nTotal Amount: $300.00"
-            ),
-            # Scanned PDF structured JSON fallback
-            AIMessage(
-                content=(
-                    '{"invoice_number": "INV-2002", "vendor": "Gamma Logistics", '
-                    '"invoice_date": "2026-01-08", "due_date": null, "total_amount": 300.0, '
-                    '"currency": "USD", "notes": "Freight"}'
-                )
-            ),
-        ]
+            )
+        )
+    responses.append(
+        # Scanned PDF structured JSON fallback
+        AIMessage(
+            content=(
+                '{"invoice_number": "INV-2002", "vendor": "Gamma Logistics", '
+                '"invoice_date": "2026-01-08", "due_date": null, "total_amount": 300.0, '
+                '"currency": "USD", "notes": "Freight"}'
+            )
+        )
     )
+    fake_llm = FakeToolCallingLLM(responses=responses)
 
     invoices, _ = extract_invoices_from_directory(inv_dir, llm=fake_llm)
 
@@ -168,6 +175,14 @@ def test_extract_invoices_text_and_scanned_fallback(tmp_path: Path) -> None:
     assert by_name["scanned_2002.pdf"].extraction_method in {"ocr", "vision"}
     assert by_name["scanned_2002.pdf"].invoice_number == "INV-2002"
     assert by_name["scanned_2002.pdf"].total_amount == 300.0
+
+    # When Tesseract is available, also verify raw OCR + heuristic parsing reads INV-2002 accurately
+    if shutil.which("tesseract") is not None:
+        heuristic_invoices, _ = extract_invoices_from_directory(inv_dir, llm=None)
+        heuristic_by_name = {i.filename: i for i in heuristic_invoices}
+        assert heuristic_by_name["scanned_2002.pdf"].extraction_method == "ocr"
+        assert heuristic_by_name["scanned_2002.pdf"].invoice_number == "INV-2002"
+        assert heuristic_by_name["scanned_2002.pdf"].total_amount == 300.0
 
 
 def test_reconcile_one_to_one_many_to_one_and_unmatched() -> None:
